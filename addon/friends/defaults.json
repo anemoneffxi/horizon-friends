@@ -1,0 +1,7 @@
+{
+  "_help": "Preset for the public relay. Live status stays off until you turn it on in the Settings tab or with /fl relay on. The relay key isn't a password; it only keeps random traffic out. To use your own relay instead, change relay_url and relay_key. Anything you change in game is saved separately and always wins over this file.",
+  "relay_enabled": false,
+  "relay_url": "https://horizon-friends.anemone-xi.workers.dev",
+  "relay_key": "0ce6e8dc76d73e03a2433e01e69fdace2684cc74a06765b5",
+  "server": ""
+}

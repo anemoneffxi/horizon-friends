@@ -1,0 +1,49 @@
+# Cloudflare Worker config for the Horizon Friends relay.
+#
+# Deploy:            npx wrangler deploy
+# Relay key:         npx wrangler secret put RELAY_KEY   (optional; put the same value in the addon's defaults.json)
+# Admin key:         npx wrangler secret put ADMIN_KEY   (optional; only you need it, for /fl admin)
+
+name = "horizon-friends"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+workers_dev = true
+
+[[durable_objects.bindings]]
+name = "SERVERS"
+class_name = "GameServer"
+
+# SQLite-backed Durable Objects work on the Workers Free plan.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["GameServer"]
+
+# Keep error logs, but don't keep a record of every request (those include IP addresses).
+[observability]
+enabled = true
+
+[observability.logs]
+invocation_logs = false
+
+[vars]
+# Addon versions. When you publish a new addon version, raise LATEST_ADDON_VERSION and
+# redeploy: older copies show "update available". Raise MIN_ADDON_VERSION only when old
+# copies must stop working (they'll be told to update).
+MIN_ADDON_VERSION = "2.0.0"
+LATEST_ADDON_VERSION = "2.1.0"
+# Where players download the addon (must start with https://). Shown with update notices.
+UPDATE_URL = "https://github.com/anemoneffxi/horizon-friends/releases/latest"
+
+# Optional tuning (defaults shown). Uncomment to change.
+# ONLINE_TTL_S = "150"          # seconds without a sync before someone shows offline
+# MIN_SYNC_MS = "15000"         # fastest a single install may sync
+# INTERVAL_S = "60"             # sync interval while a friend you share with is online
+# IDLE_INTERVAL_S = "120"       # ...while none of them are online
+# LONELY_INTERVAL_S = "300"     # ...while you aren't linked with anyone yet
+# CODE_TTL_S = "3600"           # how long a link code stays valid
+# CODES_PER_DAY = "30"          # link codes per install per day
+# REG_PER_IP_HOUR = "10"        # new installs per IP address per hour
+# REQ_PER_IP_MIN = "120"        # requests per IP address per minute
+# ADDS_PER_DAY = "300"          # names one install may add per day
+# INACTIVE_DAYS = "90"          # delete installs that haven't synced in this long
+# UNLINKED_DAYS = "14"          # ...or this long, if they never linked with anyone

@@ -1,0 +1,15 @@
+{
+  "name": "horizon-friends-relay",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Tiny presence relay for the HorizonXI friends addon (Cloudflare Worker + Durable Object).",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --port 8787",
+    "deploy": "wrangler deploy",
+    "test": "node --test test/relay.test.js"
+  },
+  "devDependencies": {
+    "wrangler": "^4"
+  }
+}
