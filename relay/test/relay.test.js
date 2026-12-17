@@ -130,7 +130,7 @@ const seleneWhere = { zone: 230, job: 6, lvl: 70, sjob: 13, slvl: 35 };
 test("health, versions and the relay key", async () => {
   const health = await (await fetch(`${BASE}/v2/health`)).json();
   assert.equal(health.ok, true);
-  assert.equal(health.version, "2.1.0");
+  assert.equal(health.version, "2.1.1");
   assert.equal(health.relay_key_required, true);
   assert.equal(health.min_addon, "2.0.0");
   assert.equal(health.latest_addon, "2.0.1");
@@ -371,6 +371,76 @@ test("status messages, online time, and hiding your times", async () => {
   k = find(r.body.friends, "Kai");
   assert.equal(k.online, false);
   assert.equal(k.since, undefined);
+});
+
+test("appearing offline: details you stop sharing are cleared right away", async () => {
+  const mia = player("Mia", "10.0.2.1");
+  const noa = player("Noa", "10.0.2.2");
+  await register(mia);
+  await register(noa);
+  await sync(mia, { friends: ["Noa"], presence: { zone: 5, job: 3, lvl: 75, sjob: 5, slvl: 37 } });
+  await sync(noa, { friends: ["Mia"], presence: { zone: 6 } });
+  await link(mia, noa);
+  await sync(mia, { friends: ["Noa"], presence: { zone: 5, job: 3, lvl: 75, sjob: 5, slvl: 37 } });
+
+  // Invisible: offline, and the last zone and job stay as "last seen" details (like logging out).
+  await sync(mia, { friends: ["Noa"], hidden: true });
+  let r = await sync(noa, { friends: ["Mia"], presence: { zone: 6 } });
+  let m = find(r.body.friends, "Mia");
+  assert.equal(m.online, false);
+  assert.deepEqual([m.zone, m.job, m.lvl], [5, 3, 75]);
+
+  // Turning zone sharing off while invisible clears the zone now, not when she's next visible.
+  await sync(mia, { friends: ["Noa"], hidden: true, withhold: ["zone"] });
+  r = await sync(noa, { friends: ["Mia"], presence: { zone: 6 } });
+  m = find(r.body.friends, "Mia");
+  assert.equal(m.online, false);
+  assert.equal(m.zone, null);
+  assert.equal(m.job, 3);
+
+  // ...and job sharing clears job, level and support job.
+  await sync(mia, { friends: ["Noa"], hidden: true, withhold: ["zone", "job", "junk", 7] });
+  r = await sync(noa, { friends: ["Mia"], presence: { zone: 6 } });
+  m = find(r.body.friends, "Mia");
+  assert.deepEqual([m.zone, m.job, m.lvl, m.sjob, m.slvl], [null, null, null, null, null]);
+  assert.equal(m.online, false);
+});
+
+test("unlinking after a block: adding back takes a new tell", async () => {
+  const oli = player("Oli", "10.0.3.1");
+  const pax = player("Pax", "10.0.3.2");
+  await register(oli);
+  await register(pax);
+  await sync(oli, { friends: ["Pax"], presence: { zone: 1 } });
+  await sync(pax, { friends: ["Oli"], presence: { zone: 2 } });
+  await link(oli, pax);
+  let r = await sync(oli, { friends: ["Pax"], presence: { zone: 1 } });
+  assert.equal(find(r.body.friends, "Pax").sharing, true);
+
+  // A code Oli was about to send Pax dies with the link.
+  const pending = await code(oli, "Pax");
+  assert.equal(pending.status, 200);
+
+  // Oli blocks Pax: the link goes for both of them.
+  const u = await post("/v2/unlink", { ...auth(oli), target: "pax" }, { ip: oli.ip });
+  assert.equal(u.status, 200, JSON.stringify(u.body));
+  assert.deepEqual(u.body, { ok: true });
+  r = await sync(pax, { friends: ["Oli"], presence: { zone: 2 } });
+  assert.deepEqual(find(r.body.friends, "Oli"), { name: "Oli", linked: false });
+  r = await sync(oli, { friends: ["Pax"], presence: { zone: 1 } });
+  assert.deepEqual(find(r.body.friends, "Pax"), { name: "Pax", linked: false }, "still listed, but no new tell yet");
+  assert.equal((await confirm(pax, pending.body.code, "Oli")).body.error, "bad_code");
+
+  // Linking again works the normal way.
+  await link(pax, oli);
+  r = await sync(oli, { friends: ["Pax"], presence: { zone: 1 } });
+  assert.equal(find(r.body.friends, "Pax").sharing, true);
+
+  // Yourself, bad names, unknown names and bad tokens.
+  assert.equal((await post("/v2/unlink", { ...auth(oli), target: "Oli" }, { ip: oli.ip })).body.error, "bad_target");
+  assert.equal((await post("/v2/unlink", { ...auth(oli), target: "No Name" }, { ip: oli.ip })).body.error, "bad_target");
+  assert.equal((await post("/v2/unlink", { ...auth(oli), target: "Nobody" }, { ip: oli.ip })).status, 200);
+  assert.equal((await post("/v2/unlink", { ...auth(oli), token: "0".repeat(32), target: "Pax" }, { ip: oli.ip })).body.error, "not_registered");
 });
 
 test("validation", async () => {

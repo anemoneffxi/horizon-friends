@@ -226,7 +226,7 @@ FLT_MAX = 3.4e38;
 
 -- Fake game state.
 local game = {
-    login = 0, members = {}, entities = {}, zoning = 0,
+    login = 0, members = {}, entities = {}, distance = {}, zoning = 0,
     job = { 3, 75, 5, 37 },
     zones = { [245] = 'Lower Jeuno', [230] = "Southern San d'Oria", [100] = 'West Ronfaure' },
     queued = {}, input = nil, chat_open = false, sounds = {}, status = 0,
@@ -256,6 +256,7 @@ local entity = {
     GetStatusServer = function (_, i) return (i == 0x100) and game.status or 0; end,
     GetActorPointer = function (_, i) return game.entities[i] and 0x1000 or 0; end,
     GetName = function (_, i) return game.entities[i] or ''; end,
+    GetDistance = function (_, i) return game.distance[i] or 25; end, -- squared, like the game (25 = 5 yalms)
 };
 local INSTALL = os.tmpname();
 os.remove(INSTALL);
@@ -298,6 +299,10 @@ addon = { path = ADDON_DIR };
 -- The addon builds Windows paths (addon.path .. '\\online.wav'); let files in its own folder resolve here.
 local real_open = io.open;
 io.open = function (path, mode)
+    -- game.fail_saves: the save file can't be written (disk full, no permission...).
+    if (game.fail_saves and type(path) == 'string' and path:find('%.tmp$') and tostring(mode):find('w')) then
+        return nil, 'Permission denied';
+    end
     if (type(path) == 'string' and path:sub(1, #ADDON_DIR + 1) == ADDON_DIR .. '\\') then
         path = ADDON_DIR .. '/' .. path:sub(#ADDON_DIR + 2):gsub('\\', '/');
     end
@@ -372,11 +377,14 @@ chat_packet(5, 230, 'Selene'); -- linkshell message, sender's zone in the packet
 chat_packet(6, 0, 'Carl');     -- system message kind: ignored
 chat_packet(0, 0, 'Dave');     -- not a friend: ignored
 game.entities[0x450] = 'Bob';  -- Bob standing nearby
+game.entities[0x451], game.distance[0x451] = 'Carl', 60 * 60; -- Carl drawn, but 60 yalms away
 game.members[1] = { active = 1, name = 'Carl', zone = 100, job = 1, lvl = 50, sjob = 2, slvl = 25 };
 game.members[1] = nil;
 frames(1);
 socket.sleep(2.1);
 frames(2);
+check('players over 50 yalms away are not "nearby"', shows('No sightings yet'), table.concat(ui.texts, ' | '));
+game.entities[0x451], game.distance[0x451] = nil, nil;
 check('friends render as rows', shows('row:Selene') and shows('row:Bob') and shows('row:Carl'));
 local function has(flags, f) return bit.band(flags or 0, f) == f; end
 check('columns can be resized and hidden', has(ui.table_flags, ImGuiTableFlags_Resizable) and has(ui.table_flags, ImGuiTableFlags_Hideable));
@@ -409,6 +417,11 @@ check('tell goes in once the chat line opens', game.input == '/tell Selene ', ga
 game.input = nil;
 command('/fl tell bob');
 check('tell goes in right away when the chat line is open', game.input == '/tell Bob ', game.input);
+command('/fl tell selene');
+check('a bare /tell from an earlier click is replaced', game.input == '/tell Selene ', game.input);
+game.input = 'on my way to Jeuno';
+command('/fl tell bob');
+check('something you were typing is never replaced', game.input == 'on my way to Jeuno' and said('left it alone%. Type: /tell Bob'), game.input);
 game.chat_open, game.input = false, nil;
 ui.popup = true;
 ui.hover = true;
@@ -583,7 +596,7 @@ end
 
 check('verify buttons for unlinked friends', shows('%[Verify%]'), table.concat(ui.texts, ' | '));
 check('update notice in the window', shows('Update available: 9%.0%.0'));
-check('update notice in chat', said('newer version of the friends addon is out %(9%.0%.0, you have 2%.1%.0'));
+check('update notice in chat', said('newer version of the friends addon is out %(9%.0%.0, you have 2%.1%.1'));
 command('/fl verify anemone');
 check("can't verify yourself", said("That's you"));
 
@@ -663,6 +676,25 @@ command('/fl blocked');
 check('/fl blocked lists them', said('Blocked: Yan'));
 command('/fl unblock yan');
 check('unblock', said('Unblocked Yan'));
+
+-- Blocking someone you're linked with removes the link on the relay too.
+local tia = other('Tia');
+command('/fl add tia');
+tell('Tia', util.verify_message(code_for(tia, 'Anemone')));
+check('linked with tia', wait_for(function () return said('Linked with Tia') end, 10), table.concat(chatlog, ' | ', #chatlog - 3));
+local function tia_sees_anemone()
+    socket.sleep(0.6); -- the test relay takes one sync per 500ms
+    local _, b = relay_post('/v2/sync', { name = 'Tia', token = tia.token, friends = { 'Anemone' } });
+    for _, fr in ipairs(b.friends or {}) do if (fr.name == 'Anemone') then return fr; end end
+    return {};
+end
+check('tia sees the link', tia_sees_anemone().linked == true);
+command('/fl block tia');
+check('blocking says the link goes too', said('Blocked Tia%. Removed from your list%. Their link codes will be ignored, and any live%-status link with them is removed'),
+    table.concat(chatlog, ' | ', #chatlog - 2));
+check('...and the relay drops it', wait_for(function () return tia_sees_anemone().linked == false; end, 10));
+check('nothing left waiting to unlink', next((fl_data_all().relay or {}).unlinks or {}) == nil);
+command('/fl unblock tia');
 
 -- Blocking asks whether to add them to the game's own blacklist; yes runs /blacklist add.
 local function last_queued() return game.queued[#game.queued] or ''; end
@@ -1349,6 +1381,27 @@ command('/fl hide on');
 check('share/hide commands', said('Sharing zone: off') and said('You now appear offline'));
 command('/fl relay');
 check('/fl relay status', said('Live status: on'));
+
+-- A save that can't be written says so once, keeps the last save, and works again later.
+local SAVE_PATH = INSTALL .. '\\config\\addons\\friends\\friends.json';
+local function read_save() local h = io.open(SAVE_PATH, 'rb'); local t = h and h:read('*a'); if (h) then h:close(); end return t; end
+local saved_before = read_save();
+game.fail_saves = true;
+local fail_at = #chatlog;
+command('/fl note bob saving test');
+socket.sleep(2.1);
+frames(2);
+check('a failed save says so', said("Couldn't save your friends list %(Permission denied%)", fail_at + 1), table.concat(chatlog, ' | ', fail_at + 1));
+command('/fl note bob saving test 2');
+socket.sleep(2.1);
+frames(2);
+local save_errors = 0;
+for i = fail_at + 1, #chatlog do if (chatlog[i]:find("Couldn't save")) then save_errors = save_errors + 1; end end
+check('...only once per problem', save_errors == 1, save_errors);
+check('...and the last save is kept as it was', read_save() == saved_before);
+game.fail_saves = false;
+command('/fl note bob saving test 3');
+check('saving works again once the problem is gone', ((fl_data_all().friends or {}).Bob or {}).note == 'saving test 3');
 
 -- 6. Unload: saves and says goodbye to the relay without erroring.
 ok, err = pcall(fire, 'unload');

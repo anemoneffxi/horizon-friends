@@ -8,6 +8,10 @@ local imgui = require('imgui');
 local util = require('fl_util');
 local theme = require('fl_theme');
 
+-- Text box sizes in bytes. Limits are in characters (notes 100, statuses 40, groups 20), and a
+-- character can take up to 4 bytes, so these fit the full length in any language.
+local NOTE_BYTES, STATUS_BYTES, GROUP_BYTES = 401, 161, 81;
+
 local ui = {
     add_buf = { '' },
     search_buf = { '' },
@@ -96,7 +100,7 @@ local function note_cell(m, row, now)
             imgui.SetKeyboardFocusHere();
             ui.edit_focus = false;
         end
-        local entered = imgui.InputText('##edit_note', ui.edit_buf, 101, ImGuiInputTextFlags_EnterReturnsTrue);
+        local entered = imgui.InputText('##edit_note', ui.edit_buf, NOTE_BYTES, ImGuiInputTextFlags_EnterReturnsTrue);
         local active = imgui.IsItemActive();
         imgui.PopItemWidth();
         if (entered) then
@@ -173,7 +177,7 @@ local function status_control(m)
             imgui.CloseCurrentPopup();
         end
         imgui.PushItemWidth(240);
-        if (imgui.InputTextWithHint('##fl_status_text', 'Or type your own and press Enter', ui.status_buf, 41, ImGuiInputTextFlags_EnterReturnsTrue)) then
+        if (imgui.InputTextWithHint('##fl_status_text', 'Or type your own and press Enter', ui.status_buf, STATUS_BYTES, ImGuiInputTextFlags_EnterReturnsTrue)) then
             m.actions.set_status(ui.status_buf[1]);
             ui.status_buf[1] = '';
             imgui.CloseCurrentPopup();
@@ -190,10 +194,16 @@ local function relay_line(m, now)
     elseif (r.state == 'ok') then
         text(C.online, ('Live status on, updated %s'):format(util.ago(r.last_ok, now)));
         status_control(m); -- shows "Invisible" while you appear offline
+        if (r.capped ~= nil) then
+            wrapped(C.recent, ('Live status covers %d of your %d friends (linked and pinned ones first).'):format(r.capped.sent, r.capped.total));
+        end
     elseif (r.state == 'waiting' or r.state == 'connecting') then
         wrapped(C.recent, 'Live status: ' .. (r.message or 'connecting...'));
     else
         wrapped(C.error, 'Live status: ' .. (r.message or 'error'));
+    end
+    if (r.stale and r.state ~= 'ok') then
+        wrapped(C.recent, 'Friends show their last known status until the relay answers.');
     end
     if (r.update ~= nil) then
         text(C.recent, ('Update available: %s (you have %s)'):format(r.update.latest, m.version or '?'));
@@ -278,7 +288,7 @@ local function group_header(m, label, list, collapsed, searching)
         if (ui.header_rename_for ~= label) then ui.header_rename_for, ui.header_rename_buf[1] = label, label; end
         imgui.TextDisabled('Rename (press Enter):');
         imgui.PushItemWidth(160);
-        if (imgui.InputText('##grp_rename', ui.header_rename_buf, 21, ImGuiInputTextFlags_EnterReturnsTrue)) then
+        if (imgui.InputText('##grp_rename', ui.header_rename_buf, GROUP_BYTES, ImGuiInputTextFlags_EnterReturnsTrue)) then
             m.actions.rename_group(label, ui.header_rename_buf[1]);
             ui.header_rename_for = nil;
             imgui.CloseCurrentPopup();
@@ -302,7 +312,7 @@ end
 -- The Groups panel (button next to the search box): create, rename and delete groups.
 local function group_manager(m, now)
     imgui.PushItemWidth(180);
-    local entered = imgui.InputTextWithHint('##fl_new_group', 'New group name', ui.new_group_buf, 21, ImGuiInputTextFlags_EnterReturnsTrue);
+    local entered = imgui.InputTextWithHint('##fl_new_group', 'New group name', ui.new_group_buf, GROUP_BYTES, ImGuiInputTextFlags_EnterReturnsTrue);
     imgui.PopItemWidth();
     imgui.SameLine();
     if (imgui.Button('Create group') or entered) then
@@ -321,7 +331,7 @@ local function group_manager(m, now)
                 imgui.SetKeyboardFocusHere();
                 ui.rename_focus = false;
             end
-            local done = imgui.InputText('##fl_rename', ui.rename_buf, 21, ImGuiInputTextFlags_EnterReturnsTrue);
+            local done = imgui.InputText('##fl_rename', ui.rename_buf, GROUP_BYTES, ImGuiInputTextFlags_EnterReturnsTrue);
             local active = imgui.IsItemActive();
             imgui.PopItemWidth();
             imgui.SameLine();
@@ -392,7 +402,7 @@ local function render_row(m, row, now, can_link)
             if (#m.groups > 0) then imgui.Separator(); end
             imgui.TextDisabled('New group (press Enter):');
             imgui.PushItemWidth(160);
-            if (imgui.InputText('##newgroup', ui.group_buf, 21, ImGuiInputTextFlags_EnterReturnsTrue)) then
+            if (imgui.InputText('##newgroup', ui.group_buf, GROUP_BYTES, ImGuiInputTextFlags_EnterReturnsTrue)) then
                 local g = ui.group_buf[1];
                 ui.group_buf[1] = '';
                 if (util.clean_group(g) ~= nil) then m.actions.group(row.name, g); end

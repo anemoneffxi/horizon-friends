@@ -34,7 +34,8 @@ local function fresh()
             sound = true,        -- play a sound when a friend comes online
             notify_pinned_only = false, -- online messages and sounds only for pinned friends
             sound_file = 'Chime', -- which one, from the addon's sounds folder
-            tokens = {},    -- server -> { character -> token }
+            tokens = {},    -- relay address -> { server -> { character -> token } }
+            unlinks = {},   -- "address server character" -> { name = true }: links to remove after a block
             admin_key = '',
         },
         -- theme: 'xi' (game style) or 'plain'; color: a preset name from fl_theme, or 'custom' (custom_color)
@@ -75,9 +76,18 @@ function store.new(path, defaults_path)
     local data, existed = read_json(path);
     if (data == nil and existed) then
         -- Keep a copy of a damaged file instead of silently overwriting it.
+        os.remove(path .. '.bad');
         os.rename(path, path .. '.bad');
     end
+    local recovered = false;
+    if (data == nil) then
+        -- Missing or damaged: a save was interrupted. Use its new copy if that was written
+        -- in full, else the previous save (see store:save).
+        data = read_json(path .. '.tmp') or read_json(path .. '.bak');
+        recovered = data ~= nil;
+    end
     self.data = fill(data or {}, fresh());
+    if (recovered) then self:mark(true); end
     -- Normalize names in case the file was edited by hand.
     local friends = {};
     for name, entry in pairs(self.data.friends) do
@@ -115,26 +125,72 @@ function store.new(path, defaults_path)
     u.overlay_scale = math.max(0.7, math.min(1.5, tonumber(u.overlay_scale) or 1.0));
     if (u.overlay_style ~= 'names' and u.overlay_style ~= 'row') then u.overlay_style = 'full'; end
     u.overlay_seen = u.overlay_seen ~= false;
+    self:migrate_tokens();
+    if (type(self.data.relay.unlinks) ~= 'table') then self.data.relay.unlinks = {}; end
     self.data.dismissed = nil; -- 1.x friend requests; links now start with a tell
     self.data.version = 2;
     return self;
 end
 
+-- Up to 2.1.0, tokens were kept per game server only, so changing the relay address sent a
+-- token to a relay it didn't come from. Now each relay address keeps its own. The old ones
+-- belong to the relay in your settings now (a token from any earlier address was already
+-- replaced when that relay didn't know it).
+function store:migrate_tokens()
+    local tokens = self.data.relay.tokens;
+    if (type(tokens) ~= 'table') then tokens = {}; self.data.relay.tokens = tokens; end
+    local old = {};
+    for key, value in pairs(tokens) do
+        if (type(key) ~= 'string' or type(value) ~= 'table') then
+            tokens[key] = nil;
+        elseif (not key:find('://', 1, true)) then
+            old[key] = value; -- server -> { character -> token }
+            tokens[key] = nil;
+        end
+    end
+    local url = self:relay().url;
+    if (next(old) == nil or url == '') then return; end
+    tokens[url] = tokens[url] or {};
+    for server, names in pairs(old) do
+        tokens[url][server] = tokens[url][server] or {};
+        for name, token in pairs(names) do
+            if (type(token) == 'string' and tokens[url][server][name] == nil) then tokens[url][server][name] = token; end
+        end
+    end
+    self:mark(true);
+end
+
+local function save_failed(self, err)
+    self.save_error = tostring(err);
+    self.dirty = true; -- try again later
+    return false, self.save_error;
+end
+
+--[[
+* Writes the save file without ever losing the previous one: the new copy goes to .tmp and is
+* checked, the old file moves aside to .bak, then the new one takes its place. (Windows can't
+* rename onto an existing file, hence the move aside.) If anything fails, the old file stays or
+* comes back, and save_error says why. A copy of the previous save stays in .bak.
+--]]
 function store:save()
     local ok, text = pcall(json.encode, self.data);
-    if (not ok) then return false, text; end
-    local tmp = self.path .. '.tmp';
-    local f = io.open(tmp, 'wb');
-    if (f == nil) then return false, 'cannot write ' .. tmp; end
-    f:write(text);
-    f:close();
-    os.remove(self.path);
-    if (not os.rename(tmp, self.path)) then
-        local g = io.open(self.path, 'wb');
-        if (g ~= nil) then g:write(text); g:close(); end
+    if (not ok) then return save_failed(self, 'could not encode: ' .. tostring(text)); end
+    local tmp, bak = self.path .. '.tmp', self.path .. '.bak';
+    local f, oerr = io.open(tmp, 'wb');
+    if (f == nil) then return save_failed(self, oerr or ('cannot write ' .. tmp)); end
+    local wrote, werr = f:write(text);
+    local closed, cerr = f:close();
+    if (not wrote or not closed) then
         os.remove(tmp);
+        return save_failed(self, werr or cerr or ('cannot write ' .. tmp));
     end
-    self.dirty = false;
+    os.remove(bak);
+    local moved = os.rename(self.path, bak); -- fails when there's no old file yet, which is fine
+    if (not os.rename(tmp, self.path)) then
+        if (moved) then os.rename(bak, self.path); end
+        return save_failed(self, 'cannot replace ' .. self.path);
+    end
+    self.dirty, self.save_error = false, nil;
     return true;
 end
 
@@ -357,17 +413,77 @@ function store:relay()
     };
 end
 
-function store:token(server, name)
-    local t = self.data.relay.tokens[server];
+-- A character's private token for one relay. `url` defaults to the relay in your settings.
+-- A token is only ever sent back to the relay that issued it.
+function store:token(server, name, url)
+    url = url or self:relay().url;
+    local servers = self.data.relay.tokens[url];
+    local t = servers and servers[server];
     return t and t[name] or nil;
 end
 
-function store:set_token(server, name, token)
+local function install_key(url, server, name) return url .. ' ' .. server .. ' ' .. name; end
+
+function store:set_token(server, name, token, url)
+    url = url or self:relay().url;
+    if (url == '') then return; end
     local tokens = self.data.relay.tokens;
-    tokens[server] = tokens[server] or {};
-    tokens[server][name] = token;
+    tokens[url] = tokens[url] or {};
+    tokens[url][server] = tokens[url][server] or {};
+    tokens[url][server][name] = token;
+    if (token == nil) then
+        -- That sign-up is gone, and its links with it: nothing left to unlink.
+        self.data.relay.unlinks[install_key(url, server, name)] = nil;
+    end
     self:mark(true);
     self:save(); -- tokens can't be recovered, so write them right away
+end
+
+--[[
+* After a block, each of your characters' sign-ups asks the relay to remove its link with
+* that person. A sign-up can only do that while its character is logged in with live status
+* on, so the request waits here until then.
+--]]
+function store:queue_unlink(friend)
+    local list = self.data.relay.unlinks;
+    for url, servers in pairs(self.data.relay.tokens) do
+        for server, names in pairs(servers) do
+            for me, token in pairs(names) do
+                if (type(token) == 'string') then
+                    local key = install_key(url, server, me);
+                    list[key] = list[key] or {};
+                    list[key][friend] = true;
+                end
+            end
+        end
+    end
+    self:mark(true);
+end
+
+-- Unblocked before a sign-up got to it: that link stays.
+function store:cancel_unlink(friend)
+    local list = self.data.relay.unlinks;
+    for key, names in pairs(list) do
+        names[friend] = nil;
+        if (next(names) == nil) then list[key] = nil; end
+    end
+    self:mark(true);
+end
+
+function store:pending_unlinks(url, server, me)
+    local out = {};
+    for name in pairs(self.data.relay.unlinks[install_key(url, server, me)] or {}) do table.insert(out, name); end
+    table.sort(out);
+    return out;
+end
+
+function store:unlink_done(url, server, me, friend)
+    local key = install_key(url, server, me);
+    local names = self.data.relay.unlinks[key];
+    if (names == nil) then return; end
+    names[friend] = nil;
+    if (next(names) == nil) then self.data.relay.unlinks[key] = nil; end
+    self:mark(true);
 end
 
 return store;

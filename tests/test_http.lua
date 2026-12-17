@@ -78,8 +78,11 @@ check('https two-label wildcard rejected', not req.ok, req.err);
 req = drive({ url = ('https://relay.test:%d/json'):format(HTTPS), timeout = 5, cafile = '/etc/ssl/certs/ca-certificates.crt' });
 check('https untrusted CA rejected', not req.ok and tostring(req.err):find('^tls') ~= nil, req.err);
 
+-- No certificate list: refuse to connect at all (never fall back to unchecked TLS).
+req = drive({ url = ('https://relay.test:%d/json'):format(HTTPS), timeout = 5 });
+check('https without cafile is refused', not req.ok and tostring(req.err):find('cacert') ~= nil, req.err);
 req = drive({ url = ('https://wrong.test:%d/json'):format(HTTPS), timeout = 5 });
-check('https without cafile skips verification', req.ok, req.err);
+check('...even for a server that would answer', not req.ok and req.status == nil, req.err);
 
 req = drive({ url = ('https://relay.test:%d/echo'):format(HTTPS), method = 'POST', body = ('{"big":"%s"}'):format(('y'):rep(6000)), timeout = 5, cafile = CA });
 check('https POST larger body', req.ok and req.body:find('yyyy') ~= nil, req.err);
@@ -93,7 +96,7 @@ check('waiting on a slow server never blocks', worst < 0.05, worst);
 req = drive({ url = 'http://127.0.0.1:9/nothing', timeout = 3 });
 check('connection refused reported', not req.ok, req.err);
 
-req = drive({ url = 'https://no-such-host.invalid/x', timeout = 3 });
+req = drive({ url = 'https://no-such-host.invalid/x', timeout = 3, cafile = CA });
 check('dns failure reported', not req.ok and tostring(req.err):find('^dns') ~= nil, req.err);
 
 local b = http.run_blocking({ url = ('http://127.0.0.1:%d/json'):format(PLAIN), timeout = 5 }, 3);

@@ -21,7 +21,8 @@ luajit tests/test_store.lua | tail -1
 [ "${PIPESTATUS[0]}" -eq 0 ] || FAIL=1
 
 echo "== addon: HTTP client"
-if [ ! -f tests/tls/server.pem ]; then
+# Throwaway test certificates (valid 2 days): make them if missing or about to expire.
+if [ ! -f tests/tls/server.pem ] || ! openssl x509 -checkend 3600 -noout -in tests/tls/server.pem >/dev/null 2>&1; then
   (cd tests/tls &&
    openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem -days 2 -subj "/CN=Friends Test CA" 2>/dev/null &&
    openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=relay.test" 2>/dev/null &&

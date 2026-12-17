@@ -2,7 +2,7 @@
 
 FFXI's built-in Friend List runs through PlayOnline, so it doesn't work on private servers. This addon gives you a friends list back. It has three layers:
 
-1. **Last seen.** It notices friends when they talk where you can see it (say, shout, yell, tell, party, linkshell), when they're in your party or alliance, or when they're standing near you. It shows when and where you last saw them.
+1. **Last seen.** It notices friends when they talk where you can see it (say, shout, yell, tell, party, linkshell), when they're in your party or alliance, or when they're standing near you (within 50 yalms, so only players the game has drawn on your screen). It shows when and where you last saw them.
 2. **One-click search.** **Sea** runs `/sea all <name>` and the game's search window opens. **Tell** puts `/tell <name>` in your chat line.
 3. **Live status (optional).** If you and a friend both run the addon, have added each other, and confirmed it once with a `/tell`, you see each other online or offline, with zone and job/level. This goes through a small relay hosted on Cloudflare. It's off unless it's turned on.
 
@@ -104,22 +104,25 @@ Once you have a group, the list splits into a section per group (A to Z, empty o
 - **Before you're linked, the relay says nothing about you.** Not your status, and not even whether you use the addon. A friend who doesn't use it looks exactly like one who does.
 - **People without the addon** can still be on your list. They get last seen and search, just not live status. (Verify would only send them a puzzling tell, so skip it for them.)
 - **Status and online time:** linked friends who are on show as "Online for 2h 15m", plus their status message if they set one. Set yours with **Set status** at the top of the window (LFG, AFK or Busy, or your own text, up to 40 characters) or `/fl status LFG Kuftal`. It lasts until you change it or log out. Click your status to change it, or **x** to clear it.
-- **Invisible:** pick **Invisible** as your status (or `/fl status invisible`) to appear offline to friends while you still see them. It's the same switch as Settings → **Appear offline** and `/fl hide on`, so turning on either one shows Invisible as your status. Going invisible replaces any status message. Unlike a message, it stays on after you log out, until you pick another status, clear it, or turn appear offline off. To keep your times private, turn off **Share how long I've been on and when I was last on**; friends then see only online or offline.
+- **Invisible:** pick **Invisible** as your status (or `/fl status invisible`) to appear offline to friends while you still see them. It's the same switch as Settings → **Appear offline** and `/fl hide on`, so turning on either one shows Invisible as your status. Going invisible replaces any status message. Unlike a message, it stays on after you log out, until you pick another status, clear it, or turn appear offline off. While you're invisible, friends see the zone and job from when you were last visible as "last seen" details (as if you'd logged out); turn off zone or job sharing and that detail is cleared from the relay right away. To keep your times private, turn off **Share how long I've been on and when I was last on**; friends then see only online or offline.
 - **What gets sent** to the relay while you're logged in:
   - your character name
   - your friends list (names only)
   - your zone and your job/level, unless you turn those off or choose to appear offline
   - your status message, if you set one
   - link codes you ask for or receive
+  - after you block someone, a request to remove your link with them
 
   Chat text and anything else about other players are never sent. The addon checks incoming tells only for the `[friends] verify` code.
-- **How often:** once a minute while a friend you share with is online, every 2 minutes while none of them are, and every 5 minutes while you aren't linked with anyone yet. Changing zones sends an update right away.
+- **How often:** once a minute while a friend you share with is online, every 2 minutes while none of them are, and every 5 minutes while you aren't linked with anyone yet. Changing zones sends an update right away, and so do privacy changes (blocking someone, appearing offline, turning off sharing), within about 15 seconds.
+- **If the relay can't be reached** for a few minutes, friends stop showing as online and show their last known status instead, with a note at the top of the window, until the relay answers again.
+- **Big lists:** the relay takes up to 200 names per character. Past that, live status covers 200 of them (linked friends first, then pinned ones) and you get a note saying so; everyone else still gets last seen and search.
 - **Where it's stored:** only on the relay, in the relay owner's Cloudflare account. `/fl relay forget` deletes your character's data from it. The relay also deletes characters that haven't been online for 90 days, or 14 days if they never linked with anyone.
 - **Each game server is separate.** The addon reads the server from Ashita's boot settings (the `--server` part of the launch command), and the relay keeps each server in its own bucket. Characters from different servers never mix, even when they share a name.
 - **A second PC, or a reinstall:** each install has its own link with each friend. To keep yours, copy `HorizonXI/Game/config/addons/friends/friends.json` to the other PC (or back after reinstalling). Otherwise just press Verify again with each friend.
 - **Alerts:** when a friend comes online you get a chat line and a sound, and when you log in you get one line listing who's online. Each one can be turned off in **Settings** or with `/fl notify`, and **Only for pinned friends** limits the online message and sound to your pinned favorites. Pick the sound from the dropdown next to its checkbox (**Play** previews it): Bell, Chime (the default), Harp, Message, Notification, Ping or Pop. To use your own, put a short `.wav` file in the addon's `sounds` folder and it shows up in the list. Keep your own copy somewhere else too, since replacing the addon folder on an update replaces that folder.
 - **Spam and blocking:** friend requests arrive as real in-game tells, so they can't be faked through the relay. **Block** (in a request, or by right-clicking a name) removes someone and ignores their codes. You can turn off the chat message for link codes and still see requests in the window.
-- **Blocking:** a block removes someone from your list, stops sharing your live status with them, and stops link codes both ways (theirs are ignored, and you can't send them one). Any code you were about to send them is dropped. Unblock with `/fl unblock`, Settings → Blocked players, or by adding them again.
+- **Blocking:** a block removes someone from your list, stops sharing your live status with them, and stops link codes both ways (theirs are ignored, and you can't send them one). Any code you were about to send them is dropped, and your link with them on the relay is removed, so if you unblock them later you'd link again with Verify. (Just removing someone keeps the link, so adding them back picks up where you left off.) If live status is off when you block someone, the link is removed the next time you're on with it. Unblock with `/fl unblock`, Settings → Blocked players, or by adding them again.
 - **The game's blacklist:** a block only affects the addon. Right after you block someone, a highlighted box at the top of the window asks **Add them to your game blacklist too?** **Add to blacklist** runs `/blacklist add <name>` for you, which hides their chat and actions in game; **No thanks** skips it (you can always type `/blist add <name>` later). Unblocking someone, or adding them back, asks the opposite: **Remove from blacklist** runs `/blacklist delete <name>`. If you unblock before answering the first question, it doesn't ask. Using `/blist` yourself doesn't change anything in the addon.
 
 ## Running your own relay
@@ -132,9 +135,9 @@ Players don't need to: the download already points to the public relay. To run a
 
 Horizon doesn't allow automation, and the wiki tells players to confirm any addon is legal through official Horizon channels (the site or Discord) before using it. So **ask staff before running this on your main**, and send them the repo link (https://github.com/anemoneffxi/horizon-friends) so they can read the source. Points worth making:
 
-- Last seen and search only *read* what your client already receives. The addon never sends anything to the game server on its own. **Sea** runs one `/sea` per click, and after you block or unblock someone, **Add to blacklist** or **Remove from blacklist** runs one `/blacklist` command per click (only if you click it). **Tell** and **Verify** only put text in your chat line; you press Enter to send it.
-- The addon reads incoming tells only to spot the `[friends] verify` code. It doesn't change or hide any chat.
-- Live status never talks to the game server. It talks to the relay over HTTPS, shares only a player's own character, and only with friends who added each other and confirmed it with a tell. It's off by default.
+- Last seen and search only *read* what your client already receives. "Nearby" only counts players the game has drawn around you, within 50 yalms, so it shows no more than you'd see by looking around. The addon never sends anything to the game server on its own. **Sea** runs one `/sea` per click, and after you block or unblock someone, **Add to blacklist** or **Remove from blacklist** runs one `/blacklist` command per click (only if you click it). **Tell** and **Verify** only put text in your chat line; you press Enter to send it.
+- The addon reads incoming tells only to spot the `[friends] verify` code. It doesn't change or hide any chat. When that code comes from someone already on your list, the addon confirms it with the relay without asking (you added them, so the link is expected); from anyone else it waits for you to click **Add back**. Either way, confirming only talks to the relay. Nothing is sent in game.
+- Live status never talks to the game server. It talks to the relay over HTTPS (checking the relay's certificate with the bundled `cacert.pem`, and refusing to connect without it), shares only a player's own character, and only with friends who added each other and confirmed it with a tell. It's off by default.
 - If staff approve only the first two parts, leave live status off.
 
 People who use it on other servers should check that server's addon rules too.
@@ -148,7 +151,9 @@ People who use it on other servers should check that server's addon rules too.
 - **"The relay key is missing or wrong":** `/fl relay key <key>`.
 - **"The relay keeps rejecting this character":** wait a bit, then `/fl relay retry`.
 - **Friends can't see each other but everything looks fine:** run `/fl relay` and compare the "server" each of you shows. If different launchers report different server names, have everyone set the same one with `/fl relay server horizonxi`, or put `"server": "horizonxi"` in the `defaults.json` you hand out.
-- **TLS or certificate errors:** make sure `cacert.pem` is still in the `friends` folder. It's used to check that you're really talking to the relay.
+- **"cacert.pem is missing", or TLS/certificate errors:** make sure `cacert.pem` is still in the `friends` folder (reinstall the addon if not). It's used to check that you're really talking to the relay, and live status won't connect without it.
+- **"Couldn't save your friends list":** the addon keeps your last save and tries again every minute. Check that the `config/addons/friends` folder isn't read-only and the disk isn't full. If a save ever goes missing, `friends.json.bak` in that folder is the one before it, and the addon loads it on its own.
+- **Switched relays?** Each relay address keeps its own sign-up, so switching back to an earlier relay picks up your links there again.
 - **A red `[friends] Window error: ...` line:** something in the window failed. Copy the line and send it over.
 
 ## For developers: running the tests

@@ -14,7 +14,7 @@
 
 addon.name    = 'friends';
 addon.author  = 'Anemone';
-addon.version = '2.1.0';
+addon.version = '2.1.1';
 addon.desc    = 'Friends list with last-seen, one-click search, and optional mutual live status.';
 addon.link    = '';
 
@@ -48,6 +48,7 @@ local fl = {
     sounds = {},      -- names of the .wav files in the addon's sounds folder
     sound_dir = nil,
     last_sound = 0,
+    save_error_told = nil, -- the save problem we last told you about
 };
 
 local SHIPPED_SOUNDS = { 'Bell', 'Chime', 'Harp', 'Message', 'Notification', 'Ping', 'Pop' };
@@ -71,20 +72,40 @@ local function chat_text()
     return (ok and type(raw) == 'string') and raw or '';
 end
 
+local function strip(s) return (s:gsub('%s+', '')); end
+
+-- True when the chat line holds something you typed, which must never be replaced. An empty
+-- line, the same text, or just "/tell Name" (from an earlier click) can be.
+local function has_draft(text)
+    local current = chat_text();
+    if (strip(current) == '' or strip(current) == strip(text)) then return false; end
+    local cmd = current:match('^%s*(/%a+)%s+%a+%s*$');
+    return not (cmd ~= nil and (cmd:lower() == '/tell' or cmd:lower() == '/t'));
+end
+
 -- Puts text in your chat line for you to send with Enter. The game only takes it while
 -- the chat line is open, so if it's closed this waits for you to open it (Space).
--- Returns true if it went in right away. `link_name` marks a link code for that friend.
+-- Returns 'filled' (it went in), 'waiting' (it goes in when you open the chat line) or
+-- 'kept' (you'd started typing something, so it was left alone).
+-- `link_name` marks a link code for that friend.
 local function fill_chat(text, link_name)
     if (chat_is_open()) then
         fl.prefill = nil;
+        if (has_draft(text)) then return 'kept'; end
         AshitaCore:GetChatManager():SetInputText(text);
-        return true;
+        return 'filled';
     end
     fl.prefill = { text = text, name = link_name, t = os.time(), open_frames = 0 };
-    return false;
+    return 'waiting';
 end
 
-local function strip(s) return (s:gsub('%s+', '')); end
+local function left_alone(text, link_name)
+    if (link_name ~= nil) then
+        say(('Your chat line already had text in it, so I left it alone. To send the code, type: %s'):format(text));
+    else
+        say(('Your chat line already had text in it, so I left it alone. Type: %s'):format(text));
+    end
+end
 
 -- Called every frame while something is waiting to go in the chat line.
 local function tick_prefill(now)
@@ -94,12 +115,8 @@ local function tick_prefill(now)
     pf.open_frames = pf.open_frames + 1;
     if (pf.open_frames < 3) then return; end -- let the game finish opening the line first
     fl.prefill = nil;
-    local current = strip(chat_text());
-    if (current == '' or current == strip(pf.text)) then
-        AshitaCore:GetChatManager():SetInputText(pf.text);
-    else
-        say(('Your chat line already had text in it, so I left it alone. To send the code, type: %s'):format(pf.text));
-    end
+    if (has_draft(pf.text)) then return left_alone(pf.text, pf.name); end
+    AshitaCore:GetChatManager():SetInputText(pf.text);
 end
 
 local function file_exists(path)
@@ -169,7 +186,10 @@ function actions.add(raw)
     local was_blocked = fl.store:is_blocked(name);
     if (fl.store:add(name, os.time())) then
         good(('Added %s.%s'):format(name, was_blocked and ' This also unblocks them.' or ''));
-        if (was_blocked) then ask_unblacklist(name); end
+        if (was_blocked) then
+            fl.store:cancel_unlink(name);
+            ask_unblacklist(name);
+        end
         fl.relay:poke(os.time());
         local offer = fl.offers[name];
         if (offer ~= nil) then
@@ -205,9 +225,13 @@ function actions.block(raw)
     fl.relay:drop(name);
     if (fl.prefill ~= nil and fl.prefill.name == name) then fl.prefill = nil; end
     local was_friend = fl.store:block(name, os.time());
+    -- Cut the live-status link too, so it can't come back without a new tell. Each of your
+    -- characters' sign-ups does this the next time it's on with live status.
+    fl.store:queue_unlink(name);
+    fl.relay.unlink_check = true;
     fl.relay:poke(os.time());
     fl.blist_prompts[name] = 'add';
-    good(('Blocked %s.%s Their link codes will be ignored. /fl unblock %s undoes this.'):format(
+    good(('Blocked %s.%s Their link codes will be ignored, and any live-status link with them is removed. /fl unblock %s undoes the block.'):format(
         name, was_friend and ' Removed from your list.' or '', name));
     say(('Also add %s to your game blacklist? Click Add to blacklist at the top of /fl, or type /blist add %s.'):format(name, name));
 end
@@ -244,6 +268,7 @@ end
 function actions.unblock(raw)
     local name = util.norm_name(raw);
     if (name ~= nil and fl.store:unblock(name)) then
+        fl.store:cancel_unlink(name);
         good(('Unblocked %s.'):format(name));
         ask_unblacklist(name);
     else
@@ -413,10 +438,13 @@ function actions.verify(raw)
     if (not fl.store:is_friend(name)) then return; end
     local function offer(code)
         local line = ('/tell %s %s'):format(name, util.verify_message(code));
-        if (fill_chat(line, name)) then
+        local result = fill_chat(line, name);
+        if (result == 'filled') then
             good(('Press Enter to send %s your link code (it only works while they\'re online): %s'):format(name, line));
-        else
+        elseif (result == 'waiting') then
             good(('Press Space to open your chat line and your link code for %s goes in. Then press Enter. Or type: %s'):format(name, line));
+        else
+            left_alone(line, name);
         end
     end
     local code = fl.relay:ready_code(name, os.time());
@@ -435,8 +463,12 @@ function actions.search(name)
 end
 
 function actions.tell(name)
-    if (not fill_chat('/tell ' .. name .. ' ')) then
+    local line = '/tell ' .. name .. ' ';
+    local result = fill_chat(line);
+    if (result == 'waiting') then
         say(('Press Space to open your chat line and write to %s.'):format(name));
+    elseif (result == 'kept') then
+        left_alone(line);
     end
 end
 
@@ -527,6 +559,9 @@ local function notify(kind, name, info)
     elseif (kind == 'update') then
         say(('A newer version of the friends addon is out (%s, you have %s).%s'):format(
             name, addon.version, (info and info.url) and (' Get it at ' .. info.url) or ''));
+    elseif (kind == 'capped') then
+        say(('Your list has %d names, more than the relay takes. Live status covers %d of them: linked friends first, then pinned ones.'):format(
+            info.total, info.sent));
     end
 end
 
@@ -635,6 +670,8 @@ local function print_relay()
     say(('Alerts: friends online %s, link codes %s, login summary %s, sound %s'):format(cfg.notify and 'on' or 'off',
         cfg.notify_links and 'on' or 'off', cfg.notify_summary and 'on' or 'off', cfg.sound and 'on' or 'off'));
     if (fl.relay.message) then say('State: ' .. fl.relay.message); end
+    if (fl.relay.stale) then say("The relay hasn't answered for a while, so friends show their last known status."); end
+    if (fl.relay.capped) then say(('Live status covers %d of your %d friends (linked and pinned ones first).'):format(fl.relay.capped.sent, fl.relay.capped.total)); end
     if (fl.relay.update) then say(('Update available: %s (you have %s)'):format(fl.relay.update.latest, addon.version)); end
 end
 
@@ -948,6 +985,13 @@ ashita.events.register('d3d_present', 'fl_present', function ()
         fl.relay.state, fl.relay.message = 'error', tostring(err);
     end
     fl.store:tick(now);
+    if (fl.store.save_error ~= fl.save_error_told) then
+        -- Say so once per problem (the store keeps the old file and tries again).
+        fl.save_error_told = fl.store.save_error;
+        if (fl.save_error_told ~= nil) then
+            bad(("Couldn't save your friends list (%s). Your last save is kept, and it'll try again in a minute."):format(fl.save_error_told));
+        end
+    end
     for name, offer in pairs(fl.offers) do
         if (now - offer.t > OFFER_TTL) then fl.offers[name] = nil; end
     end

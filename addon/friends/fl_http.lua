@@ -137,8 +137,8 @@ local Request = {};
 Request.__index = Request;
 
 --[[
-* opts: url, method, body, headers (table), timeout (seconds), cafile (enables
-*       certificate + hostname checks for https), user_agent
+* opts: url, method, body, headers (table), timeout (seconds), cafile (the
+*       certificates to trust; required for https), user_agent
 --]]
 function http.new(opts)
     local self = setmetatable({ opts = opts, state = 'start', buf = {}, received = 0, sent = 0 }, Request);
@@ -146,6 +146,9 @@ function http.new(opts)
     local u, err = http.parse_url(opts.url);
     if (u == nil) then self:fail(err); return self; end
     if (u.scheme == 'https' and ssl == nil) then self:fail('https is not available (LuaSec missing)'); return self; end
+    -- Without a certificate list there's no way to tell the real server from an impostor,
+    -- so don't connect at all rather than connect unchecked.
+    if (u.scheme == 'https' and opts.cafile == nil) then self:fail('tls: no certificate list (cacert.pem) to check the server with'); return self; end
     self.u = u;
 
     local body = opts.body or '';
@@ -235,12 +238,9 @@ function Request:advance()
                     mode = 'client',
                     protocol = 'any',
                     options = { 'all', 'no_sslv2', 'no_sslv3', 'no_tlsv1' },
-                    verify = 'none',
+                    verify = { 'peer', 'fail_if_no_peer_cert' },
+                    cafile = self.opts.cafile,
                 };
-                if (self.opts.cafile ~= nil) then
-                    params.verify = { 'peer', 'fail_if_no_peer_cert' };
-                    params.cafile = self.opts.cafile;
-                end
                 local conn, werr = ssl.wrap(self.sock, params);
                 if (conn == nil) then return self:fail('tls: ' .. tostring(werr)); end
                 self.conn = conn;
@@ -254,7 +254,7 @@ function Request:advance()
         elseif (st == 'handshake') then
             local ok, herr = self.conn:dohandshake();
             if (ok) then
-                if (self.opts.cafile ~= nil and not http.cert_matches_host(self.conn, self.u.host)) then
+                if (not http.cert_matches_host(self.conn, self.u.host)) then
                     return self:fail('tls: certificate is not for ' .. self.u.host);
                 end
                 self.state = 'send';

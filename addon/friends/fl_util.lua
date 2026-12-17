@@ -21,30 +21,42 @@ function util.norm_name(s)
 end
 
 --[[
+* The first `max` characters of a UTF-8 string. Counts characters, not bytes, so a
+* multi-byte character (Japanese, accented letters) is never cut in half.
+--]]
+function util.cut_chars(s, max)
+    local n, stop = 0, 0;
+    -- A character is one byte that isn't a continuation byte, plus its continuation bytes.
+    for _, last in s:gmatch('()[^\128-\191][\128-\191]*()') do
+        n = n + 1;
+        if (n > max) then break; end
+        stop = last - 1;
+    end
+    return s:sub(1, stop);
+end
+
+local function one_line(s)
+    return (s:gsub('[%c]', ' '):gsub('%s+', ' '):gsub('^ ', ''):gsub(' $', ''));
+end
+
+--[[
 * Tidies a friend note: one line, no control characters, at most 100 characters.
 --]]
 function util.clean_note(s)
     if (type(s) ~= 'string') then return nil; end
-    s = s:gsub('[%c]', ' '):gsub('%s+', ' '):gsub('^ ', ''):gsub(' $', '');
+    s = util.cut_chars(one_line(s), 100);
     if (#s == 0) then return nil; end
-    return s:sub(1, 100);
+    return s;
 end
 
 --[[
-* Tidies a status message: one line, at most 40 characters (counting UTF-8 characters,
-* so a multi-byte character is never cut in half).
+* Tidies a status message: one line, at most 40 characters.
 --]]
 function util.clean_status(s)
     if (type(s) ~= 'string') then return nil; end
-    s = s:gsub('[%c]', ' '):gsub('%s+', ' '):gsub('^ ', ''):gsub(' $', '');
+    s = util.cut_chars(one_line(s), 40);
     if (#s == 0) then return nil; end
-    local out, n = {}, 0;
-    for ch in s:gmatch('[%z\1-\127\194-\244][\128-\191]*') do
-        n = n + 1;
-        if (n > 40) then break; end
-        out[n] = ch;
-    end
-    return table.concat(out);
+    return s;
 end
 
 --[[
@@ -65,9 +77,9 @@ end
 --]]
 function util.clean_group(s)
     if (type(s) ~= 'string') then return nil; end
-    s = s:gsub('[%c]', ' '):gsub('%s+', ' '):gsub('^ ', ''):gsub(' $', '');
+    s = util.cut_chars(one_line(s), 20);
     if (#s == 0) then return nil; end
-    return s:sub(1, 20);
+    return s;
 end
 
 --[[

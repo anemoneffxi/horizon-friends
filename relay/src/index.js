@@ -20,7 +20,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 
-const VERSION = "2.1.0";
+const VERSION = "2.1.1";
 const DAY_S = 86400;
 const MAX_BODY_BYTES = 8192;
 const MAX_FRIENDS = 200;
@@ -182,6 +182,7 @@ const ACTIONS = {
   "/v2/code": "code",
   "/v2/confirm": "confirm",
   "/v2/offline": "offline",
+  "/v2/unlink": "unlink",
   "/v2/unregister": "unregister",
   "/v2/admin": "admin",
 };
@@ -469,14 +470,27 @@ export class GameServer extends DurableObject {
         nowS, nowS, nowS + ttl, since,
         presence.zone, presence.job, presence.lvl, presence.sjob, presence.slvl, presence.msg, hideSeen, me.id
       );
-    } else if (body.hidden === true && me.online_until > nowS) {
-      this.sql.exec(
-        "UPDATE installs SET online_until = 0, online_since = 0, last_seen = ?, last_sync = ?, hide_seen = ? WHERE id = ?",
-        nowS, nowS, hideSeen, me.id
-      );
-    } else if (staleSync || me.hide_seen !== hideSeen) {
-      this.sql.exec("UPDATE installs SET last_sync = ?, hide_seen = ? WHERE id = ?", staleSync ? nowS : me.last_sync, hideSeen, me.id);
+      return;
     }
+    // No presence (appearing offline). The last zone and job stay as "last seen" details,
+    // except ones the player has stopped sharing: those go now, not when they're next visible.
+    const sets = [];
+    const args = [];
+    let touch = staleSync;
+    if (body.hidden === true && me.online_until > nowS) {
+      sets.push("online_until = 0", "online_since = 0", "last_seen = ?");
+      args.push(nowS);
+      touch = true;
+    }
+    const withhold = Array.isArray(body.withhold) ? body.withhold : [];
+    if (withhold.includes("zone") && me.zone !== null) sets.push("zone = NULL");
+    if (withhold.includes("job") && [me.job, me.lvl, me.sjob, me.slvl].some((v) => v !== null)) {
+      sets.push("job = NULL", "lvl = NULL", "sjob = NULL", "slvl = NULL");
+    }
+    if (!sets.length && !touch && me.hide_seen === hideSeen) return; // nothing changed: no write
+    sets.push("last_sync = ?", "hide_seen = ?");
+    args.push(touch ? nowS : me.last_sync, hideSeen, me.id);
+    this.sql.exec(`UPDATE installs SET ${sets.join(", ")} WHERE id = ?`, ...args);
   }
 
   async register(body, meta) {
@@ -611,6 +625,25 @@ export class GameServer extends DurableObject {
       if (me.online_until > nowS) {
         this.sql.exec("UPDATE installs SET online_until = 0, online_since = 0, last_seen = ? WHERE id = ?", nowS, me.id);
       }
+      return { ok: true };
+    });
+  }
+
+  // After a block: this install stops being linked with every install of `target`, and link
+  // codes between them are dropped. Linking again takes a new tell. (Removing someone from
+  // your list keeps the link, so adding them back needs no new tell; a block doesn't.)
+  async unlink(body, meta) {
+    return this.run(async () => {
+      await this.guard(meta);
+      const me = await this.install(body);
+      const target = normName(body.target, "bad_target");
+      if (target === me.name) throw new HttpError(400, "bad_target");
+      const ids = this.sql.exec("SELECT id FROM installs WHERE name = ?", target).toArray().map((r) => r.id);
+      for (const id of ids) {
+        this.sql.exec("DELETE FROM links WHERE a = ? AND b = ?", Math.min(id, me.id), Math.max(id, me.id));
+        this.sql.exec("DELETE FROM codes WHERE issuer = ? AND target = ?", id, me.name);
+      }
+      this.sql.exec("DELETE FROM codes WHERE issuer = ? AND target = ?", me.id, target);
       return { ok: true };
     });
   }

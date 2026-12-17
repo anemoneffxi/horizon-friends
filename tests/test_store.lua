@@ -64,6 +64,81 @@ s:save();
 local again = store.new(DIR .. '/friends2.json', '/nonexistent/defaults.json');
 groups = again:groups();
 check('empty groups survive a reload', table.concat(groups, ',') == 'Kept Empty,Static', table.concat(groups, ','));
+
+local function write(path, t) local h = io.open(path, 'wb'); h:write(json.encode(t)); h:close(); end
+local function read(path) local h = io.open(path, 'rb'); if (h == nil) then return nil; end local t = h:read('*a'); h:close(); return t; end
+
+-- Tokens belong to one relay address: a token is never handed to a different relay.
+local defaults_a = DIR .. '/defaults-a.json';
+write(defaults_a, { relay_enabled = true, relay_url = 'https://relay-a.example/', relay_key = 'k' });
+-- A 2.1.0 save keeps tokens per game server only: they move under the relay in use.
+write(DIR .. '/old-tokens.json', { version = 2, friends = {}, blocked = {},
+    relay = { tokens = { ['play.horizonxi.com'] = { Anemone = 'TOKENOLD', Meraki = 'TOKENMULE' } } } });
+local t = store.new(DIR .. '/old-tokens.json', defaults_a);
+check('old tokens move under the relay in use', t:token('play.horizonxi.com', 'Anemone') == 'TOKENOLD'
+    and t.data.relay.tokens['https://relay-a.example'] ~= nil and t.data.relay.tokens['play.horizonxi.com'] == nil, json.encode(t.data.relay.tokens));
+t.data.relay.url = 'https://relay-b.example';
+check('another relay address has no token', t:token('play.horizonxi.com', 'Anemone') == nil);
+t:set_token('play.horizonxi.com', 'Anemone', 'TOKENB');
+check('its own token is kept separately', t:token('play.horizonxi.com', 'Anemone') == 'TOKENB'
+    and t:token('play.horizonxi.com', 'Anemone', 'https://relay-a.example') == 'TOKENOLD');
+t.data.relay.url = '';
+check('switching back finds the first token', t:token('play.horizonxi.com', 'Anemone') == 'TOKENOLD');
+local reloaded = store.new(DIR .. '/old-tokens.json', defaults_a);
+check('tokens per address survive a reload', reloaded:token('play.horizonxi.com', 'Anemone', 'https://relay-b.example') == 'TOKENB'
+    and reloaded:token('play.horizonxi.com', 'Meraki', 'https://relay-a.example') == 'TOKENMULE');
+
+-- Blocking queues a link removal for each of your sign-ups; unblocking first cancels it.
+local A, B, S = 'https://relay-a.example', 'https://relay-b.example', 'play.horizonxi.com';
+t:queue_unlink('Vex');
+check('unlink queued for every sign-up', #t:pending_unlinks(A, S, 'Anemone') == 1 and #t:pending_unlinks(A, S, 'Meraki') == 1
+    and #t:pending_unlinks(B, S, 'Anemone') == 1, json.encode(t.data.relay.unlinks));
+t:unlink_done(A, S, 'Anemone', 'Vex');
+check('done for one sign-up, still waiting on the others', #t:pending_unlinks(A, S, 'Anemone') == 0 and #t:pending_unlinks(A, S, 'Meraki') == 1);
+t:cancel_unlink('Vex');
+check('unblocking cancels the rest', next(t.data.relay.unlinks) == nil, json.encode(t.data.relay.unlinks));
+t:queue_unlink('Wren');
+t:set_token(S, 'Meraki', nil, A);
+check('a sign-up that is gone drops its queue', #t:pending_unlinks(A, S, 'Meraki') == 0 and #t:pending_unlinks(A, S, 'Anemone') == 1);
+
+-- A save that fails part way never loses the previous save, and says why.
+local path = DIR .. '/safe.json';
+local ss = store.new(path, '/nonexistent/defaults.json');
+ss:add('Bob', 1);
+check('first save', ss:save() == true and read(path):find('"Bob"') ~= nil);
+ss:add('Carl', 2);
+local real_open = io.open;
+io.open = function (p, mode)
+    if (p == path .. '.tmp') then
+        return { write = function () return nil, 'No space left on device'; end, close = function () return true; end };
+    end
+    return real_open(p, mode);
+end
+local ok_save, save_err = ss:save();
+io.open = real_open;
+check('a failed write reports failure', ok_save == false and tostring(save_err):find('No space') ~= nil and ss.save_error ~= nil and ss.dirty == true, tostring(save_err));
+check('...and the previous save is untouched', read(path):find('"Bob"') ~= nil and read(path):find('"Carl"') == nil);
+check('...and no half-written copy is left', read(path .. '.tmp') == nil);
+-- The swap fails (on Windows a rename can't replace a file): the old file goes back in place.
+local real_rename = os.rename;
+os.rename = function (a, b) if (a == path .. '.tmp') then return nil, 'denied'; end return real_rename(a, b); end
+ok_save = ss:save();
+os.rename = real_rename;
+check('a failed swap reports failure', ok_save == false and ss.dirty == true);
+check('...and puts the old file back', read(path) ~= nil and read(path):find('"Bob"') ~= nil and read(path):find('"Carl"') == nil);
+check('saving works again afterwards', ss:save() == true and ss.save_error == nil and ss.dirty == false and read(path):find('"Carl"') ~= nil);
+check('the previous save is kept as .bak', (read(path .. '.bak') or ''):find('"Bob"') ~= nil and read(path .. '.bak'):find('"Carl"') == nil);
+-- Interrupted between steps: the previous save (.bak), or the new copy (.tmp) if it was written in full.
+os.remove(path);
+local rec = store.new(path, '/nonexistent/defaults.json');
+check('missing save: the previous one comes back from .bak', rec:is_friend('Bob') and rec.dirty == true);
+write(path .. '.tmp', { version = 2, friends = { Bob = { added = 1 }, Carl = { added = 2 }, Dee = { added = 3 } }, blocked = {} });
+rec = store.new(path, '/nonexistent/defaults.json');
+check('...or the new copy from .tmp', rec:is_friend('Dee'));
+f = io.open(path, 'wb'); f:write('{"friends": {"Bob"'); f:close(); -- damaged
+rec = store.new(path, '/nonexistent/defaults.json');
+check('damaged save: kept aside as .bad, and a good copy loaded', read(path .. '.bad') ~= nil and rec:is_friend('Dee'));
+
 os.execute('rm -rf "' .. DIR .. '"');
 print(('%d passed, %d failed'):format(passed, fails));
 os.exit(fails == 0 and 0 or 1);

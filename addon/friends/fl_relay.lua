@@ -22,6 +22,9 @@ local MIN_GAP = 16;    -- the relay accepts one sync per install every 15s
 local FAST_POLL = 20;  -- sync this often while waiting for a friend to confirm your code...
 local FAST_FOR = 180;  -- ...for this long after you got the code
 local MAX_JOBS = 5;
+local MAX_FRIENDS = 200; -- the relay's list limit (a relay can report a lower one)
+
+local CAFILE_MISSING = "cacert.pem is missing from the addon folder, so live status can't check that it's really talking to your relay. Reinstall the addon to get it back.";
 
 -- Messages for link requests that fail.
 local JOB_ERRORS = {
@@ -43,6 +46,17 @@ local function update_text(body, have)
     return s;
 end
 
+-- Who we sync as: relay address, game server and character. A token belongs to all three.
+local function identity_of(url, server, name) return url .. '|' .. server .. '|' .. name; end
+local function split_identity(id)
+    if (id == nil) then return nil; end
+    return id:match('^(.-)|(.-)|(.+)$');
+end
+
+-- Friends show online on the relay for about 2.5 sync intervals after their last sync, so
+-- once our own last good sync is older than that, we can't vouch for anyone being on.
+local function stale_after(interval) return math.floor(interval * 2.5) + 15; end
+
 function relay.new(opts)
     return setmetatable({
         opts = opts,        -- { version, cafile, notify = function(kind, name, info) }
@@ -57,37 +71,50 @@ function relay.new(opts)
         interval = 60,
         failures = 0,
         reregs = 0,
-        identity = nil,     -- "server|Name" currently being synced
+        identity = nil,     -- "address|server|Name" currently being synced
         online_as = nil,    -- identity we last told the relay was online
         blocked = nil,      -- identity we stopped retrying (needs /fl relay retry)
         first_sync = true,
         update = nil,       -- { latest, url } once the relay says a newer addon is out
+        poked = false,      -- something changed while a sync was on its way: send another soon
+        stale = false,      -- statuses are older than the relay can vouch for (relay unreachable)
+        capped = nil,       -- { sent, total } when the list is over the relay's limit
+        max_friends = nil,  -- a lower limit the relay told us about
+        unlink_check = false, -- look for links to remove after a block (see store:queue_unlink)
+        unlinking = false,
         now = 0,
     }, relay);
 end
 
-function relay:request(ctx, path, body, extra_headers)
+-- True when this relay address can't be reached safely (https without cacert.pem).
+function relay:insecure(url)
+    return url:match('^https://') ~= nil and self.opts.cafile == nil;
+end
+
+function relay:request(ctx, path, body, extra_headers, url)
+    url = url or ctx.cfg.url;
     body.relay_key = (ctx.cfg.key ~= '' and ctx.cfg.key) or nil;
     body.v = self.opts.version;
     return http.new({
-        url = ctx.cfg.url .. path,
+        url = url .. path,
         method = 'POST',
         body = json.encode(body),
         headers = extra_headers,
         timeout = 15,
-        cafile = ctx.cfg.url:match('^https://') and self.opts.cafile or nil,
+        cafile = url:match('^https://') and self.opts.cafile or nil,
         user_agent = 'ashita-friends/' .. tostring(self.opts.version),
     });
 end
 
-function relay:start(kind, ctx, path, body, meta)
-    local ok, req = pcall(self.request, self, ctx, path, body);
+function relay:start(kind, ctx, path, body, meta, url)
+    local ok, req = pcall(self.request, self, ctx, path, body, nil, url);
     if (not ok) then
         self.state, self.message = 'error', 'Internal error: ' .. tostring(req);
         return;
     end
     self.req, self.req_kind, self.req_meta = req, kind, meta;
     self.last_start = ctx.now;
+    if (kind == 'sync') then self.poked = false; end -- this one carries the latest changes
 end
 
 function relay:retry_later(now, msg)
@@ -112,9 +139,11 @@ function relay:retry()
     self.next_sync = 0;
 end
 
--- Ask for a sync soon (friends list or zone changed), within the relay's rate limit.
+-- Ask for a sync soon (friends list, zone or privacy settings changed), within the relay's
+-- rate limit. A sync already on its way was built before the change, so another follows it.
 function relay:poke(now)
     self.next_sync = math.min(self.next_sync, math.max(now + 1, self.last_start + MIN_GAP));
+    if (self.req ~= nil) then self.poked = true; end
 end
 
 -- Forgets any link code you got for (or sent to) this name, e.g. after you block them.
@@ -146,17 +175,59 @@ function relay:mark_sent(name, code, now)
     return true;
 end
 
+-- Tells the relay we went offline, with the token for the relay we were online on
+-- (which may not be the one in your settings anymore).
 function relay:send_offline(ctx)
-    local server, name = (self.online_as or ''):match('^(.-)|(.+)$');
+    local url, server, name = split_identity(self.online_as);
     self.online_as = nil;
-    if (server == nil or ctx.cfg.url == '') then return; end
-    local token = ctx.store:token(server, name);
+    if (url == nil or url == '' or self:insecure(url)) then return; end
+    local token = ctx.store:token(server, name, url);
     if (token == nil) then return; end
-    self:start('offline', ctx, '/v2/offline', { server = server, name = name, token = token });
+    self:start('offline', ctx, '/v2/offline', { server = server, name = name, token = token }, nil, url);
 end
 
 function relay:reset()
     self.statuses, self.pending, self.first_sync = {}, {}, true;
+    self.stale, self.capped, self.max_friends, self.capped_told = false, nil, nil, false;
+end
+
+-- Once the relay has been out of reach too long, stop showing anyone as online: they show
+-- their last known status instead, until the relay answers again.
+function relay:check_stale(now)
+    if (self.stale or self.last_ok == 0 or next(self.statuses) == nil) then return; end
+    if (now - self.last_ok <= stale_after(self.interval)) then return; end
+    self.stale = true;
+    for _, f in pairs(self.statuses) do
+        if (f.online) then
+            f.online, f.was_online, f.since, f.msg = false, true, nil, nil;
+            if (f.last_seen ~= nil) then f.last_seen = math.max(f.last_seen, self.last_ok); end
+        end
+    end
+end
+
+-- The names to send: all of them, or when that's over the relay's limit, linked friends
+-- first, then pinned ones, then the rest in order.
+function relay:pick_friends(ctx)
+    local names, max = ctx.friends or {}, self.max_friends or MAX_FRIENDS;
+    if (#names <= max) then
+        self.capped = nil;
+        return names;
+    end
+    local rank = {};
+    for _, n in ipairs(names) do
+        local st, e = self.statuses[n], ctx.store and ctx.store:entry(n);
+        rank[n] = (st ~= nil and st.linked) and 0 or ((e ~= nil and e.pinned) and 1 or 2);
+    end
+    local sorted = {};
+    for i, n in ipairs(names) do sorted[i] = n; end
+    table.sort(sorted, function (a, b)
+        if (rank[a] ~= rank[b]) then return rank[a] < rank[b]; end
+        return a < b;
+    end);
+    local out = {};
+    for i = 1, max do out[i] = sorted[i]; end
+    self.capped = { sent = max, total = #names };
+    return out;
 end
 
 function relay:apply(body, ctx)
@@ -175,7 +246,8 @@ function relay:apply(body, ctx)
             if (f.linked and not (old and old.linked) and not (p and p.kind == 'confirmed')) then
                 notify('linked', name, f);
             end
-            if (f.sharing and f.online and not (old and old.sharing and old.online)) then
+            -- (was_online: online before the relay went out of reach, so not news now.)
+            if (f.sharing and f.online and not (old and old.sharing and (old.online or old.was_online))) then
                 notify('online', name, f);
             end
         end
@@ -208,7 +280,7 @@ function relay:apply(body, ctx)
         end
     end
 
-    self.statuses, self.first_sync = fresh, false;
+    self.statuses, self.first_sync, self.stale = fresh, false, false;
 end
 
 function relay:handle(kind, r, meta, ctx)
@@ -223,7 +295,7 @@ function relay:handle(kind, r, meta, ctx)
 
     if (r.status == 200 and kind == 'register') then
         if (type(body.token) ~= 'string') then return self:retry_later(now, 'Relay sent no token'); end
-        ctx.store:set_token(meta.server, meta.name, body.token);
+        ctx.store:set_token(meta.server, meta.name, body.token, meta.url);
         self.failures, self.next_sync = 0, now;
         return;
     end
@@ -232,7 +304,16 @@ function relay:handle(kind, r, meta, ctx)
         self.failures, self.reregs, self.state, self.message, self.last_ok = 0, 0, 'ok', nil, now;
         self.interval = math.max(MIN_GAP, tonumber(body.interval) or 60);
         self.next_sync = now + (self:waiting(now) and math.min(self.interval, FAST_POLL) or self.interval);
+        if (self.poked) then
+            -- Something changed (a block, appearing offline...) after this sync was built.
+            self.next_sync = math.min(self.next_sync, math.max(now + 1, self.last_start + MIN_GAP));
+        end
         self.online_as = (not meta.hidden) and meta.identity or nil;
+        self.unlink_check = true;
+        if (self.capped ~= nil and not self.capped_told) then
+            self.capped_told = true;
+            if (self.opts.notify) then self.opts.notify('capped', nil, self.capped); end
+        end
         return;
     end
 
@@ -248,7 +329,7 @@ function relay:handle(kind, r, meta, ctx)
     end
     if (err == 'not_registered' or err == 'bad_token') then
         -- The relay doesn't know this install (deleted after a long break, or by the relay owner): sign up again.
-        ctx.store:set_token(meta.server, meta.name, nil);
+        ctx.store:set_token(meta.server, meta.name, nil, meta.url);
         self.reregs = self.reregs + 1;
         if (self.reregs > 3) then
             return self:block('The relay keeps rejecting this character. Try /fl relay retry later.');
@@ -263,7 +344,14 @@ function relay:handle(kind, r, meta, ctx)
         return self:block('The game server name is not valid for the relay. Set one with /fl relay server <name>.');
     end
     if (err == 'too_many_friends') then
-        return self:block('Your list is over the relay limit of 200 friends.');
+        -- This relay takes fewer names than we sent: send its limit (best first) from now on.
+        local max = math.floor(tonumber(body.max) or 0);
+        if (max > 0 and max < (self.max_friends or MAX_FRIENDS)) then
+            self.max_friends = max;
+            self.next_sync = now + 1;
+            return;
+        end
+        return self:retry_later(now, ('Your list is over the relay limit of %s friends'):format(tostring(body.max or MAX_FRIENDS)));
     end
     if (err == 'relay_full') then
         return self:retry_later(now, 'The relay is full right now');
@@ -276,9 +364,10 @@ end
 function relay:queue(ctx, path, fields, cb)
     local cfg, me = ctx.cfg, ctx.me;
     if (not cfg.enabled or cfg.url == '') then return cb(nil, 'Live status is off. Turn it on with /fl relay on.'); end
+    if (self:insecure(cfg.url)) then return cb(nil, CAFILE_MISSING); end
     if (not me.logged_in) then return cb(nil, 'Log in first.'); end
     if (#self.jobs >= MAX_JOBS) then return cb(nil, 'Too many requests at once. Try again in a moment.'); end
-    table.insert(self.jobs, { path = path, fields = fields, cb = cb, server = ctx.server, name = me.name, deadline = ctx.now + 60 });
+    table.insert(self.jobs, { path = path, fields = fields, cb = cb, url = cfg.url, server = ctx.server, name = me.name, deadline = ctx.now + 60 });
 end
 
 function relay:fail_jobs(msg)
@@ -305,7 +394,7 @@ function relay:run_jobs(ctx)
 
     local j = self.jobs[1];
     if (j == nil) then return; end
-    local token = ctx.store:token(j.server, j.name);
+    local token = ctx.store:token(j.server, j.name, j.url);
     if (token == nil) then
         -- Not signed up yet (just logged in or just turned live status on): wait a little.
         if (ctx.now > j.deadline or self.blocked ~= nil) then
@@ -317,7 +406,7 @@ function relay:run_jobs(ctx)
     table.remove(self.jobs, 1);
     local body = { server = j.server, name = j.name, token = token };
     for k, v in pairs(j.fields) do body[k] = v; end
-    local ok, req = pcall(self.request, self, ctx, j.path, body);
+    local ok, req = pcall(self.request, self, ctx, j.path, body, nil, j.url);
     if (not ok) then return j.cb(nil, 'Internal error: ' .. tostring(req)); end
     self.job = { req = req, j = j };
 end
@@ -348,6 +437,22 @@ function relay:confirm(ctx, sender, code, cb)
     end);
 end
 
+-- Removes this sign-up's link with someone you blocked (one at a time, in the background).
+function relay:send_unlink(ctx)
+    local url, server, me = ctx.cfg.url, ctx.server, ctx.me.name;
+    local name = ctx.store:pending_unlinks(url, server, me)[1];
+    if (name == nil) then return; end
+    self.unlinking = true;
+    self:queue(ctx, '/v2/unlink', { target = name }, function (body, _, code)
+        self.unlinking = false;
+        -- Done, or this relay is too old to do it (not_found): either way nothing more to send.
+        if (body ~= nil or code == 'not_found' or code == 'bad_target') then
+            ctx.store:unlink_done(url, server, me, name);
+            self.unlink_check = true; -- the next one, if any
+        end
+    end);
+end
+
 --[[
 * Called every frame.
 * ctx = { now, cfg = store:relay(), me = tracker.me(), server, friends = { names }, store }
@@ -355,6 +460,7 @@ end
 function relay:tick(ctx)
     local now = ctx.now;
     self.now = now;
+    self:check_stale(now);
 
     if (self.req ~= nil and self.req:step()) then
         local r, kind, meta = self.req, self.req_kind, self.req_meta;
@@ -373,6 +479,13 @@ function relay:tick(ctx)
 
     local cfg, me = ctx.cfg, ctx.me;
     local on = cfg.enabled and cfg.url ~= '';
+    if (on and self:insecure(cfg.url)) then
+        -- No way to check the relay's certificate: send nothing at all.
+        if (#self.jobs > 0) then self:fail_jobs(CAFILE_MISSING); end
+        if (self.job ~= nil) then self:run_jobs(ctx); end -- one already on its way (to an earlier address) may finish
+        self.state, self.message = 'error', CAFILE_MISSING;
+        return;
+    end
     if (not on and #self.jobs > 0) then self:fail_jobs('Live status is off.'); end
     if (on or self.job ~= nil) then self:run_jobs(ctx); end -- lets a request already in flight finish
     if (self.req ~= nil) then return; end
@@ -394,25 +507,37 @@ function relay:tick(ctx)
         return;
     end
 
-    local identity = ctx.server .. '|' .. me.name;
+    local identity = identity_of(cfg.url, ctx.server, me.name);
     if (identity ~= self.identity) then
+        -- New character, server or relay address: the old relay hears we left (with its own token).
         if (self.online_as ~= nil and self.online_as ~= identity) then return self:send_offline(ctx); end
         self:reset();
         self.identity, self.next_sync, self.failures, self.reregs = identity, 0, 0, 0;
     end
-    if (self.blocked == identity or now < self.next_sync or me.zoning) then return; end
+    if (self.blocked == identity) then return; end
+    if (self.unlink_check and self.state == 'ok' and not self.unlinking) then
+        self.unlink_check = false;
+        self:send_unlink(ctx);
+    end
+    if (now < self.next_sync or me.zoning) then return; end
 
-    local meta = { server = ctx.server, name = me.name, identity = identity, hidden = cfg.hidden };
-    local token = ctx.store:token(ctx.server, me.name);
+    local meta = { url = cfg.url, server = ctx.server, name = me.name, identity = identity, hidden = cfg.hidden };
+    local token = ctx.store:token(ctx.server, me.name, cfg.url);
     if (token == nil) then
         self.state, self.message = 'connecting', 'Signing up ' .. me.name .. ' with the relay';
         return self:start('register', ctx, '/v2/register', { server = ctx.server, name = me.name }, meta);
     end
 
-    local body = { server = ctx.server, name = me.name, token = token, friends = ctx.friends };
+    local body = { server = ctx.server, name = me.name, token = token, friends = self:pick_friends(ctx) };
     if (cfg.share_times == false) then body.hide_seen = true; end
     if (cfg.hidden) then
         body.hidden = true;
+        -- Details you stopped sharing go from the relay even while you appear offline
+        -- (it keeps your last zone and job as "last seen" details otherwise).
+        local withhold = {};
+        if (not cfg.share_zone) then table.insert(withhold, 'zone'); end
+        if (not cfg.share_job) then table.insert(withhold, 'job'); end
+        if (#withhold > 0) then body.withhold = withhold; end
     else
         local p = { online = true };
         if (cfg.share_zone and (me.zone or 0) > 0) then p.zone = me.zone; end
@@ -431,6 +556,7 @@ end
 function relay:admin(ctx, action, name, cb)
     if (self.admin_req ~= nil) then return cb(nil, 'another admin request is still running'); end
     if (ctx.cfg.url == '') then return cb(nil, 'no relay address set'); end
+    if (self:insecure(ctx.cfg.url)) then return cb(nil, CAFILE_MISSING); end
     if (ctx.cfg.admin_key == '') then return cb(nil, 'no admin key set (/fl admin key <key>)'); end
     local ok, req = pcall(self.request, self, ctx, '/v2/admin',
         { server = ctx.server, action = action, name = name },
@@ -443,15 +569,17 @@ end
 function relay:forget(ctx, cb)
     local me = ctx.me;
     if (not me.logged_in) then return cb(nil, 'log in first'); end
-    local token = ctx.store:token(ctx.server, me.name);
+    local url = ctx.cfg.url;
+    local token = ctx.store:token(ctx.server, me.name, url);
     if (token == nil) then return cb({ ok = true }); end
+    if (self:insecure(url)) then return cb(nil, CAFILE_MISSING); end
     if (self.admin_req ~= nil) then return cb(nil, 'busy, try again in a moment'); end
-    local ok, req = pcall(self.request, self, ctx, '/v2/unregister', { server = ctx.server, name = me.name, token = token });
+    local ok, req = pcall(self.request, self, ctx, '/v2/unregister', { server = ctx.server, name = me.name, token = token }, nil, url);
     if (not ok) then return cb(nil, tostring(req)); end
     self.admin_req = req;
     self.admin_cb = function (body, err)
         if (body ~= nil) then
-            ctx.store:set_token(ctx.server, me.name, nil);
+            ctx.store:set_token(ctx.server, me.name, nil, url);
             self.online_as = nil;
             self:reset();
         end
@@ -462,18 +590,18 @@ end
 -- On unload/exit: tell the relay we left (waits up to 2 seconds).
 function relay:shutdown(ctx)
     if (self.req ~= nil) then self.req:cancel(); self.req = nil; end
-    local server, name = (self.online_as or ''):match('^(.-)|(.+)$');
+    local url, server, name = split_identity(self.online_as);
     self.online_as = nil;
-    if (server == nil or ctx.cfg.url == '') then return; end
-    local token = ctx.store:token(server, name);
+    if (url == nil or url == '' or self:insecure(url)) then return; end
+    local token = ctx.store:token(server, name, url);
     if (token == nil) then return; end
     local body = {
         server = server, name = name, token = token, v = self.opts.version,
         relay_key = (ctx.cfg.key ~= '' and ctx.cfg.key) or nil,
     };
     http.run_blocking({
-        url = ctx.cfg.url .. '/v2/offline', method = 'POST', body = json.encode(body), timeout = 2,
-        cafile = ctx.cfg.url:match('^https://') and self.opts.cafile or nil,
+        url = url .. '/v2/offline', method = 'POST', body = json.encode(body), timeout = 2,
+        cafile = url:match('^https://') and self.opts.cafile or nil,
         user_agent = 'ashita-friends/' .. tostring(self.opts.version),
     }, 2);
 end

@@ -19,6 +19,15 @@ eq('note trims and joins lines', util.clean_note('  PLD main\n  met in   Kuftal 
 eq('note empty clears', util.clean_note('   '), nil);
 eq('note capped at 100', #util.clean_note(('x'):rep(150)), 100);
 eq('note non-string', util.clean_note(5), nil);
+-- Limits count characters, so Japanese (3 bytes each) is never cut mid-character.
+local A = '\227\129\130'; -- "あ"
+eq('note counts characters, not bytes', util.clean_note(A:rep(120)), A:rep(100));
+eq('note keeps a short Japanese note whole', util.clean_note(A:rep(40)), A:rep(40));
+eq('group counts characters, not bytes', util.clean_group(A:rep(25)), A:rep(20));
+eq('group never ends on half a character', util.clean_group(('a'):rep(19) .. A .. A), ('a'):rep(19) .. A);
+eq('cut_chars mixed widths', util.cut_chars('é' .. A .. 'xyz', 3), 'é' .. A .. 'x');
+eq('cut_chars shorter string unchanged', util.cut_chars('abc', 10), 'abc');
+eq('cut_chars empty', util.cut_chars('', 5), '');
 eq('search empty matches all', util.matches('Selene', nil, '  '), true);
 eq('search by name, any case', util.matches('Selene', nil, 'LEN'), true);
 eq('search by note', util.matches('Bob', 'PLD main', 'pld'), true);

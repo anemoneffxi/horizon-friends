@@ -13,6 +13,7 @@ local tracker = {
 };
 
 local PC_FIRST, PC_LAST = 0x400, 0x6FF; -- player characters in the entity table
+local NEARBY_YALMS = 50; -- about as far as the game draws other players
 
 local function truthy(v)
     return v == true or (type(v) == 'number' and v ~= 0);
@@ -95,9 +96,17 @@ function tracker.scan(store, me, now)
     end
 
     if (me.zoning) then return; end
+    -- Players near you: only ones the game has drawn (they have a model on screen), and
+    -- within 50 yalms, so this is no more than you could see by looking around.
     local ent = mm:GetEntity();
+    local max_sq = NEARBY_YALMS * NEARBY_YALMS; -- the game keeps distances squared
     for i = PC_FIRST, PC_LAST do
+        local close = false;
         if (ent:GetActorPointer(i) ~= 0) then
+            local ok, d = pcall(function () return ent:GetDistance(i); end);
+            close = ok and type(d) == 'number' and d <= max_sq;
+        end
+        if (close) then
             local name = util.norm_name(ent:GetName(i));
             if (name ~= nil and name ~= me.name and store:is_friend(name)) then
                 tracker.nearby[name] = now;

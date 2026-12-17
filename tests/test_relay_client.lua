@@ -171,6 +171,29 @@ selene.store.data.relay.share_zone = true;
 selene.store.data.relay.share_job = true;
 selene.sync();
 
+-- Appearing offline keeps your last zone and job as "last seen" details, but turning one
+-- off while invisible takes it off the relay right away (not when you're next visible).
+anemone.sync();
+selene.store.data.relay.hidden = true;
+selene.sync();
+anemone.sync();
+local sz = anemone.status('Selene');
+check('invisible: offline, last zone and job kept', sz.online == false and sz.zone == 230 and sz.job == 6, json.encode(sz));
+selene.store.data.relay.share_zone = false;
+selene.sync();
+anemone.sync();
+sz = anemone.status('Selene');
+check('turning zone off while invisible clears it', sz.online == false and sz.zone == nil and sz.job == 6, json.encode(sz));
+selene.store.data.relay.share_job = false;
+selene.sync();
+anemone.sync();
+sz = anemone.status('Selene');
+check('...and job too', sz.online == false and sz.zone == nil and sz.job == nil and sz.lvl == nil, json.encode(sz));
+selene.store.data.relay.hidden = false;
+selene.store.data.relay.share_zone = true;
+selene.store.data.relay.share_job = true;
+selene.sync();
+
 -- Logging out sends "offline".
 selene.me = { logged_in = false };
 for _ = 1, 300 do selene.relay:tick(selene.ctx()); if (selene.relay.req == nil and selene.relay.online_as == nil) then break; end; socket.sleep(0.01); end
@@ -195,6 +218,30 @@ bob.store:add('Anemone', os.time());
 bob.sync();
 anemone.sync();
 check('bob live after adding back', anemone.status('Bob').sharing and anemone.status('Bob').online);
+
+-- A change made while a sync is on its way (blocking someone, appearing offline) goes out
+-- right after it, not a whole interval later.
+socket.sleep(0.6);
+anemone.relay.next_sync = 0;
+anemone.relay:tick(anemone.ctx());
+check('a sync is on its way', anemone.relay.req ~= nil and anemone.relay.req_kind == 'sync');
+anemone.relay:poke(os.time());
+for _ = 1, 1500 do anemone.relay:tick(anemone.ctx()); if (anemone.relay.req == nil) then break; end; socket.sleep(0.01); end
+check('a change during a sync is sent right after it', anemone.relay.state == 'ok' and anemone.relay.next_sync <= anemone.relay.last_start + 16,
+    anemone.relay.next_sync - anemone.relay.last_start);
+
+-- The relay goes quiet: after a while nobody shows online (last known status instead), and when
+-- it answers again, friends who were on don't set off a second "online" alert.
+check('selene online before the outage', anemone.status('Selene').online == true, json.encode(anemone.status('Selene') or {}));
+anemone.relay.last_ok = os.time() - 1000;
+anemone.relay:tick(anemone.ctx());
+local st = anemone.status('Selene');
+check('no answer for long: last known status, not online', anemone.relay.stale and st.online == false and st.was_online == true, json.encode(st));
+local notes_before_stale = #anemone.notes;
+anemone.sync();
+check('relay answers again: fresh status', not anemone.relay.stale and anemone.status('Selene').online == true);
+check('...with no repeat online alert', table.concat(anemone.notes, ',', notes_before_stale + 1):find('online:Selene', 1, true) == nil,
+    table.concat(anemone.notes, ',', notes_before_stale + 1));
 
 -- Someone else signs up as "Selene": allowed, but it can't see or touch anything.
 local fake = player('Selene', 1, 1, 1, { file = 'fake' });
@@ -243,6 +290,99 @@ local down = player('Dana', 1, 1, 1);
 down.store.data.relay.url = 'http://127.0.0.1:9';
 down.sync();
 check('unreachable relay backs off', down.relay.state == 'error' and down.relay.next_sync > os.time() + 10, down.relay.message);
+
+-- No cacert.pem: an https relay is never contacted at all, and the reason is shown.
+local nocert = player('Nell', 1, 1, 1);
+nocert.store.data.relay.url = 'https://127.0.0.1:9';
+for _ = 1, 5 do nocert.relay:tick(nocert.ctx()); end
+check('no cacert.pem: nothing is sent', nocert.relay.req == nil and nocert.relay.state == 'error'
+    and (nocert.relay.message or ''):find('cacert.pem', 1, true) ~= nil, nocert.relay.message);
+local _, ncerr = nocert.code('Anemone');
+check('...and link requests say why', ncerr ~= nil and ncerr:find('cacert.pem', 1, true) ~= nil, ncerr);
+
+-- Changing the relay address: the old relay hears you left (with its own token), the new one
+-- gets a sign-up of its own, and no token ever goes to a relay that didn't issue it.
+local http = require('fl_http');
+local real_new, sent = http.new, {};
+http.new = function (opts) table.insert(sent, opts); return real_new(opts); end
+local url_a = anemone.store:relay().url;
+local token_a = anemone.store:token(SERVER, 'Anemone');
+anemone.sync();
+check('selene sees anemone before the switch', selene.sync() and selene.status('Anemone').online == true, json.encode(selene.status('Anemone') or {}));
+anemone.store.data.relay.url = ('http://localhost:%d'):format(PORT);
+anemone.sync(); -- the old relay hears we left
+anemone.sync(); -- sign-up at the new address
+anemone.sync(); -- first sync there
+local token_b = anemone.store:token(SERVER, 'Anemone');
+check('the new address gets its own sign-up', anemone.relay.state == 'ok' and token_b ~= nil and token_b ~= token_a, anemone.relay.message);
+check('the old token stays with the old address', anemone.store:token(SERVER, 'Anemone', url_a) == token_a);
+selene.sync();
+check('the old relay heard we left', selene.status('Anemone').online == false, json.encode(selene.status('Anemone') or {}));
+anemone.store.data.relay.url = ''; -- back to the address from defaults.json
+anemone.sync(); -- the new relay hears we left
+anemone.sync();
+check('switching back reuses the old token, links intact', anemone.store:token(SERVER, 'Anemone') == token_a
+    and anemone.status('Selene') ~= nil and anemone.status('Selene').linked == true, json.encode(anemone.status('Selene') or {}));
+http.new = real_new;
+local leaked, to_b = false, 0;
+for _, o in ipairs(sent) do
+    local body = o.body or '';
+    if (o.url:find('://localhost', 1, true)) then
+        to_b = to_b + 1;
+        if (body:find(token_a, 1, true)) then leaked = true; end
+    elseif (token_b ~= nil and body:find(token_b, 1, true)) then
+        leaked = true;
+    end
+end
+check('no token went to a relay that did not issue it', to_b >= 3 and not leaked, ('%d requests to the new address'):format(to_b));
+
+-- Over the relay's 200-name limit: syncing carries on with 200 names (linked friends first),
+-- and goes back to the whole list once it fits.
+local gus = player('Gus', 1, 1, 1);
+local zoey = player('Zoey', 2, 2, 2);
+gus.store:add('Zoey', os.time());
+zoey.store:add('Gus', os.time());
+gus.sync(); gus.sync(); zoey.sync(); zoey.sync();
+local zc = zoey.code('Gus');
+gus.confirm('Zoey', zc and zc.code or '');
+gus.sync();
+check('gus and zoey linked', gus.status('Zoey') and gus.status('Zoey').linked == true, json.encode(gus.status('Zoey') or {}));
+local letters, pals = 'abcdefghijklmnopqrstuvwxyz', {};
+for i = 0, 204 do
+    local n = 'Pal' .. letters:sub(i % 26 + 1, i % 26 + 1) .. letters:sub(math.floor(i / 26) + 1, math.floor(i / 26) + 1);
+    table.insert(pals, n);
+    gus.store:add(n, os.time());
+end
+gus.sync();
+local count = 0;
+for _ in pairs(gus.relay.statuses) do count = count + 1; end
+check('over 200 names: still syncing, with 200 of them', gus.relay.state == 'ok' and count == 200 and gus.relay.capped ~= nil
+    and gus.relay.capped.sent == 200 and gus.relay.capped.total == 206, tostring(gus.relay.message) .. ' / ' .. count);
+check('linked friends come first', gus.status('Zoey') ~= nil and gus.status('Zoey').linked == true);
+check('told once in chat', gus.noted('capped:nil'));
+for i = 1, 10 do gus.store:remove(pals[i]); end
+gus.sync();
+count = 0;
+for _ in pairs(gus.relay.statuses) do count = count + 1; end
+check('back under the limit: the whole list again', gus.relay.state == 'ok' and gus.relay.capped == nil and count == 196, count);
+
+-- Blocking removes the live-status link too, so adding them back takes a new tell.
+-- (Just removing someone keeps the link, so adding back restores it.)
+gus.store:block('Zoey', os.time());
+gus.store:queue_unlink('Zoey');
+gus.relay.unlink_check = true;
+local gus_url = gus.store:relay().url;
+for _ = 1, 1500 do
+    gus.relay:tick(gus.ctx());
+    if (#gus.store:pending_unlinks(gus_url, SERVER, 'Gus') == 0 and not gus.relay.unlinking) then break; end
+    socket.sleep(0.01);
+end
+check('blocking sends the unlink', #gus.store:pending_unlinks(gus_url, SERVER, 'Gus') == 0);
+zoey.sync();
+check('the link is gone for the other side', zoey.status('Gus') ~= nil and zoey.status('Gus').linked == false, json.encode(zoey.status('Gus') or {}));
+gus.store:add('Zoey', os.time()); -- adding back also unblocks
+gus.sync();
+check('adding back after a block needs a new tell', gus.status('Zoey') ~= nil and gus.status('Zoey').linked == false, json.encode(gus.status('Zoey') or {}));
 
 -- Shutdown (unload) sends offline right away.
 check('selene online before shutdown', anemone.sync() and anemone.status('Selene').online == true, json.encode(anemone.status('Selene') or {}));
