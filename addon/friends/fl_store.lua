@@ -40,6 +40,7 @@ local function fresh()
         },
         -- theme: 'xi' (game style) or 'plain'; color: a preset name from fl_theme, or 'custom' (custom_color)
         ui = { visible = true, theme = 'xi', color = 'navy', custom_color = { 0.30, 0.45, 0.80 }, opacity = 0.92, locked = false, overlay = false, overlay_min = false,
+            compact = false, -- stack friend details even in a wide window
             hide_busy = true, collapsed = {}, -- collapsed: group name -> true
             overlay_scale = 1.0,      -- overlay text size, 0.7 to 1.5
             overlay_style = 'full',   -- 'full' (zone and job), 'names' (one per line) or 'row' (one line per group)
@@ -87,7 +88,7 @@ function store.new(path, defaults_path)
         recovered = data ~= nil;
     end
     self.data = fill(data or {}, fresh());
-    if (recovered) then self:mark(true); end
+    if (recovered) then self.recovering = true; self:mark(true); end
     -- Normalize names in case the file was edited by hand.
     local friends = {};
     for name, entry in pairs(self.data.friends) do
@@ -176,6 +177,8 @@ function store:save()
     local ok, text = pcall(json.encode, self.data);
     if (not ok) then return save_failed(self, 'could not encode: ' .. tostring(text)); end
     local tmp, bak = self.path .. '.tmp', self.path .. '.bak';
+    -- The recovery source may be our only copy. Never truncate it on retry.
+    if (self.recovering) then tmp = self.path .. '.restore'; end
     local f, oerr = io.open(tmp, 'wb');
     if (f == nil) then return save_failed(self, oerr or ('cannot write ' .. tmp)); end
     local wrote, werr = f:write(text);
@@ -184,11 +187,18 @@ function store:save()
         os.remove(tmp);
         return save_failed(self, werr or cerr or ('cannot write ' .. tmp));
     end
-    os.remove(bak);
-    local moved = os.rename(self.path, bak); -- fails when there's no old file yet, which is fine
+    local moved = false;
+    if (not self.recovering) then
+        os.remove(bak);
+        moved = os.rename(self.path, bak);
+    end
     if (not os.rename(tmp, self.path)) then
         if (moved) then os.rename(bak, self.path); end
         return save_failed(self, 'cannot replace ' .. self.path);
+    end
+    if (self.recovering) then
+        os.remove(self.path .. '.tmp');
+        self.recovering = nil;
     end
     self.dirty, self.save_error = false, nil;
     return true;

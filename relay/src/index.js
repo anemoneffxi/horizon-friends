@@ -20,7 +20,7 @@
 
 import { DurableObject } from "cloudflare:workers";
 
-const VERSION = "2.1.1";
+const VERSION = "2.2.0";
 const DAY_S = 86400;
 const MAX_BODY_BYTES = 8192;
 const MAX_FRIENDS = 200;

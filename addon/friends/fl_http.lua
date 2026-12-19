@@ -4,7 +4,7 @@
 * The game calls our code once per frame, so nothing here may wait on the
 * network. A request is a little state machine: connect -> TLS handshake ->
 * send -> receive. Each call to req:step() moves it forward as far as it can
-* without blocking, and returns true once the request has finished.
+* without blocking, except for uncached DNS, and returns true when finished.
 *
 * Uses the LuaSocket + LuaSec copies that ship with Ashita v4 (socket, socket.ssl).
 * Works outside the game too (plain LuaSocket/LuaSec), which is how it's tested.
@@ -44,12 +44,19 @@ function http.parse_url(url)
 end
 
 -- DNS lookups block, so cache them for 10 minutes (they take a few ms).
-local function resolve(host)
+local function resolve(host, cached_only)
     if (host:match('^%d+%.%d+%.%d+%.%d+$')) then return host; end
     local hit = dns_cache[host];
-    if (hit ~= nil and now() - hit.t < 600) then return hit.ip; end
+    if (hit ~= nil and now() - hit.t < (hit.ip and 600 or 15)) then return hit.ip, hit.err; end
+    -- Unload must not wait for the system resolver. Also coalesce failed
+    -- lookups from sync and verification requests during an outage.
+    if (cached_only) then return nil, 'dns: no fresh cached address'; end
     local ip, err = socket.dns.toip(host);
-    if (ip == nil) then return nil, 'dns: ' .. tostring(err); end
+    if (ip == nil) then
+        local message = 'dns: ' .. tostring(err);
+        dns_cache[host] = { err = message, t = now() };
+        return nil, message;
+    end
     dns_cache[host] = { ip = ip, t = now() };
     return ip;
 end
@@ -215,7 +222,7 @@ function Request:advance()
     for _ = 1, 8 do
         local st = self.state;
         if (st == 'start') then
-            local ip, err = resolve(self.u.host);
+            local ip, err = resolve(self.u.host, self.opts.cached_dns_only);
             if (ip == nil) then return self:fail(err); end
             self.sock = socket.tcp();
             self.sock:settimeout(0);

@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.2.0
+
+**Friends window**
+- Switch between All, Online, Recent and Pinned. Online includes nearby players; Recent is for unconfirmed sightings in the last ten minutes. Filters temporarily open matching groups without changing the saved layout or overlay.
+- Search by zone or job as well as name, note and group. Clear the search with x or reset an empty view with Show all friends.
+- Narrow windows stack details under Status, keeping Sea, Tell and Verify accessible. Choose Settings > Window > Always use compact list to use this layout at any width.
+- Clearer table headers, alternating rows, wrapped status messages and aligned overlay details. Stale live data is labeled as last known rather than a fresh offline report.
+
+**Diagnostics and reliability**
+
+- Use `/fl diagnose` to check sync, transport, certificate bundle and save state without printing personal details.
+- The overlay warns when live status is stale. Settings explain who receives friend names and who can see live status.
+- The main window and overlay now share one sorted list per frame.
+- Failed DNS lookups are cached for 15 seconds. Unloading skips uncached DNS and gives the offline request one second. If it cannot reach the relay, presence expires normally.
+- A failed recovery save no longer overwrites the only valid temporary copy or removes the backup.
+- Works with the existing 2.1.1 relay. No re-verification required.
+
 ## 2.1.1
 
 A privacy and reliability release, from a review of 2.1.0. No new features.

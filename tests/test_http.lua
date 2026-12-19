@@ -33,6 +33,25 @@ local function drive(opts)
     return req, worst, steps;
 end
 
+-- No real DNS requests: a failed lookup is shared briefly, then retried.
+do
+    local lookup, clock = socket.dns.toip, socket.gettime;
+    local calls, when = 0, 100;
+    socket.gettime = function () return when; end
+    socket.dns.toip = function () calls = calls + 1; return nil, 'unavailable'; end
+    local opts = { url = 'http://offline.test/', cached_dns_only = true };
+    local req = http.new(opts);
+    check('shutdown avoids uncached DNS', req:step() and not req.ok and calls == 0);
+    opts.cached_dns_only = false;
+    http.new(opts):step();
+    http.new(opts):step();
+    check('failed DNS cached briefly', calls == 1);
+    when = when + 16;
+    http.new(opts):step();
+    check('failed DNS retried', calls == 2);
+    socket.dns.toip, socket.gettime = lookup, clock;
+end
+
 -- Pure parsing helpers.
 check('parse_url https default port', http.parse_url('https://a.b.dev/v1/sync').port == 443);
 check('parse_url explicit port + path', (function ()

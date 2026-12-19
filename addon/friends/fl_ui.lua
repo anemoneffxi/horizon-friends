@@ -15,6 +15,7 @@ local NOTE_BYTES, STATUS_BYTES, GROUP_BYTES = 401, 161, 81;
 local ui = {
     add_buf = { '' },
     search_buf = { '' },
+    filter = 'All', -- temporary view, never changes the saved list or overlay
     edit_note = nil,         -- whose note is being typed in the Note column
     edit_buf = { '' },
     edit_focus = false,
@@ -135,7 +136,7 @@ local STATUS_PRESETS = { 'LFG', 'AFK', 'Busy' };
 
 -- Your own status message: shown next to your name for friends who share live status.
 local function status_control(m)
-    imgui.SameLine();
+    if (imgui.GetWindowSize() >= 580 and #(m.status_msg or '') < 28) then imgui.SameLine(); end
     -- Invisible is Appear offline; it takes the place of a status message.
     local invisible = m.cfg.hidden == true;
     local current = invisible and 'Invisible' or m.status_msg;
@@ -191,6 +192,9 @@ local function relay_line(m, now)
     local r = m.relay;
     if (r.state == 'off') then
         imgui.TextDisabled('Live status is off. You still get last-seen and search.');
+    elseif (r.stale) then
+        text(C.recent, 'Live status stale | Last update: ' .. util.ago(r.last_ok, now));
+        if (r.message) then wrapped(C.dim, r.message); end
     elseif (r.state == 'ok') then
         text(C.online, ('Live status on, updated %s'):format(util.ago(r.last_ok, now)));
         status_control(m); -- shows "Invisible" while you appear offline
@@ -201,9 +205,6 @@ local function relay_line(m, now)
         wrapped(C.recent, 'Live status: ' .. (r.message or 'connecting...'));
     else
         wrapped(C.error, 'Live status: ' .. (r.message or 'error'));
-    end
-    if (r.stale and r.state ~= 'ok') then
-        wrapped(C.recent, 'Friends show their last known status until the relay answers.');
     end
     if (r.update ~= nil) then
         text(C.recent, ('Update available: %s (you have %s)'):format(r.update.latest, m.version or '?'));
@@ -219,29 +220,36 @@ local function sorted_keys(t)
 end
 
 local function build_rows(m, now)
+    -- The window and overlay share one model for this frame only.
+    if (m.rows) then return m.rows; end
     local rows = {};
+    local counts = { Online = 0, Recent = 0, Pinned = 0 };
     for _, name in ipairs(m.store:names()) do
         local e = m.store:entry(name);
         local st = util.status_for(m.relay.statuses[name], e.seen, m.nearby[name], now, m.me.zone);
+        if (st.kind == 'online' or st.kind == 'nearby') then counts.Online = counts.Online + 1;
+        elseif (st.kind == 'seen' and st.recent) then counts.Recent = counts.Recent + 1; end
+        if (e.pinned) then counts.Pinned = counts.Pinned + 1; end
         table.insert(rows, {
             name = name, note = e.note, pinned = e.pinned, group = e.group, status = st,
+            job_text = util.job_string(st.job, st.lvl, st.sjob, st.slvl),
             where = m.zone_name(st.zone) or '', job_name = util.job_abbr(st.job), job_lvl = st.lvl,
         });
     end
-    return util.sort_rows(rows);
+    counts.All, m.counts = #rows, counts;
+    m.rows = util.sort_rows(rows);
+    return m.rows;
 end
 
 -- Game style has no ImGui title bar; this row replaces it.
 local function title_row(m, rows)
-    local online = 0;
-    for _, r in ipairs(rows) do
-        if (r.status.kind == 'online' or r.status.kind == 'nearby') then online = online + 1; end
-    end
+    local online = m.counts.Online;
     text(C.label, 'Friends');
-    if (online > 0) then
-        imgui.SameLine();
-        text(C.online, ('%d online'):format(online));
-    end
+    imgui.SameLine();
+    text(C.dim, ('(%d)'):format(#rows));
+    imgui.SameLine();
+    text(online > 0 and C.online or C.dim, ('%d online'):format(online));
+    if (imgui.IsItemHovered()) then imgui.SetTooltip('Live friends and players nearby. Recent sightings are not counted.'); end
     local w = imgui.GetWindowSize();
     imgui.SameLine();
     imgui.SetCursorPosX(w - 38);
@@ -303,7 +311,7 @@ local function group_header(m, label, list, collapsed, searching)
     end
     if (imgui.IsItemHovered()) then
         if (#list == 0) then imgui.SetTooltip('Empty. To add someone, right-click their name and choose Group. Right-click here to rename or delete it.');
-        elseif (searching) then imgui.SetTooltip('Groups stay open while you search.');
+        elseif (searching) then imgui.SetTooltip('Groups stay open while searching or filtering.');
         elseif (label == OTHER) then imgui.SetTooltip('Friends without a group. Click to fold or unfold.');
         else imgui.SetTooltip('Click to fold or unfold. Right-click to rename or delete the group.'); end
     end
@@ -376,6 +384,9 @@ end
 local function render_row(m, row, now, can_link)
     local st = row.status;
     local label, color = status_text(st, now);
+    if (m.relay.stale and st.live) then
+        label, color = (st.t or 0) > 0 and ('Last known: ' .. util.ago(st.t, now)) or 'Live status stale', C.pending;
+    end
     imgui.PushID(row.name);
     imgui.TableNextRow();
 
@@ -418,27 +429,34 @@ local function render_row(m, row, now, can_link)
     end
 
     imgui.TableNextColumn();
-    text(color, label);
+    if (m.compact) then wrapped(color, label); else text(color, label); end
     local hovered = imgui.IsItemHovered();
     if (st.msg ~= nil) then
-        imgui.SameLine();
-        text(C.recent, st.msg);
+        wrapped(C.recent, st.msg);
         hovered = hovered or imgui.IsItemHovered();
     end
     if (hovered) then
-        if (st.live) then imgui.SetTooltip('Live status from the relay' .. (st.msg and ('\nTheir status: ' .. st.msg) or ''));
+        if (m.relay.stale and st.live) then imgui.SetTooltip('The relay is unavailable. This is not a current offline report.');
+        elseif (st.live) then imgui.SetTooltip(label .. '\nLive status from the relay' .. (st.msg and ('\nTheir status: ' .. st.msg) or ''));
         elseif (st.unshared) then imgui.SetTooltip("You're linked, but they don't have you on their list.");
         elseif (can_link and not st.linked) then imgui.SetTooltip('No live status yet. If they use this addon, press Verify while they\'re online.'); end
     end
 
-    imgui.TableNextColumn();
-    text(C.text, row.where);
-
-    imgui.TableNextColumn();
-    text(C.text, util.job_string(st.job, st.lvl, st.sjob, st.slvl));
-
-    imgui.TableNextColumn();
-    note_cell(m, row, now);
+    local job = row.job_text;
+    if (m.compact) then
+        if (row.where ~= '') then wrapped(C.dim, row.where); end
+        if (job ~= '') then text(C.dim, job); end
+        if (row.note or ui.edit_note == row.name) then note_cell(m, row, now); end
+    else
+        imgui.TableNextColumn();
+        text(C.text, row.where);
+        if (row.where ~= '' and imgui.IsItemHovered()) then imgui.SetTooltip(row.where); end
+        imgui.TableNextColumn();
+        text(C.text, job);
+        if (job ~= '' and imgui.IsItemHovered()) then imgui.SetTooltip(job); end
+        imgui.TableNextColumn();
+        note_cell(m, row, now);
+    end
 
     imgui.TableNextColumn();
     if (imgui.Button('Sea')) then m.actions.search(row.name); end
@@ -447,7 +465,7 @@ local function render_row(m, row, now, can_link)
     if (imgui.Button('Tell')) then m.actions.tell(row.name); end
     if (imgui.IsItemHovered()) then imgui.SetTooltip('Puts /tell ' .. row.name .. ' in your chat line'); end
     if (can_link and not st.linked) then
-        imgui.SameLine();
+        if (not m.compact) then imgui.SameLine(); end
         local ls = link_state(m, row.name, now);
         if (ls == 'ready' and m.prefill_for == row.name) then
             imgui.TextDisabled('Press Space');
@@ -549,11 +567,49 @@ local function render_asks(m)
     if (fresh) then imgui.SetScrollY(0); end
 end
 
+local views = {
+    { 'All', 'Everyone on your list.' },
+    { 'Online', 'Confirmed by live status or standing nearby.' },
+    { 'Recent', 'Seen in the last 10 minutes without a confirmed online status.' },
+    { 'Pinned', 'Friends you pinned, including offline friends.' },
+};
+
+local function in_view(row, view)
+    local st = row.status;
+    if (view == 'Online') then return st.kind == 'online' or st.kind == 'nearby'; end
+    if (view == 'Recent') then return st.kind == 'seen' and st.recent; end
+    if (view == 'Pinned') then return row.pinned; end
+    return true;
+end
+
+local function view_bar(counts)
+    local width, used = imgui.GetWindowSize(), 0;
+    for _, view in ipairs(views) do
+        local name = view[1];
+        local label = ('%s %d'):format(name, counts[name]);
+        local size = imgui.CalcTextSize(label) + 20;
+        if (used + size > width - 44) then used = 0; end
+        if (used > 0) then imgui.SameLine(); end
+        used = used + size;
+        local selected = ui.filter == name;
+        if (selected) then
+            imgui.PushStyleColor(ImGuiCol_Button, C.label);
+            imgui.PushStyleColor(ImGuiCol_Text, { 0.04, 0.06, 0.11, 1 });
+        end
+        local clicked = imgui.SmallButton(label .. '###fl_view_' .. name);
+        if (selected) then imgui.PopStyleColor(2); end
+        if (imgui.IsItemHovered()) then imgui.SetTooltip(view[2]); end
+        if (clicked) then ui.filter = name; end
+    end
+end
+
 local function render_friends(m, now, rows)
     relay_line(m, now);
 
-    imgui.PushItemWidth(150);
-    local entered = imgui.InputText('##fl_add', ui.add_buf, 16, ImGuiInputTextFlags_EnterReturnsTrue);
+    local width = imgui.GetWindowSize();
+    m.compact = width < 580 or m.store.data.ui.compact == true;
+    imgui.PushItemWidth(140);
+    local entered = imgui.InputTextWithHint('##fl_add', 'Character name', ui.add_buf, 16, ImGuiInputTextFlags_EnterReturnsTrue);
     imgui.PopItemWidth();
     imgui.SameLine();
     if (imgui.Button('Add friend') or entered) then
@@ -562,10 +618,13 @@ local function render_friends(m, now, rows)
         if (#s > 0) then m.actions.add(s); end
         ui.add_buf[1] = '';
     end
-    imgui.SameLine();
-    imgui.PushItemWidth(230); -- wide enough for the whole hint
-    imgui.InputTextWithHint('##fl_search', 'Search names, notes, groups', ui.search_buf, 32);
+    if (width >= 580) then imgui.SameLine(); end
+    imgui.PushItemWidth(math.max(135, width - (width >= 580 and 390 or 150)));
+    imgui.InputTextWithHint('##fl_search', 'Name, note, group, zone or job', ui.search_buf, 32);
     imgui.PopItemWidth();
+    imgui.SameLine();
+    if (imgui.SmallButton('x##fl_clear_search')) then ui.search_buf[1] = ''; end
+    if (imgui.IsItemHovered()) then imgui.SetTooltip('Clear search'); end
     imgui.SameLine();
     if (imgui.Button('Groups')) then imgui.OpenPopup('##fl_groups'); end
     if (imgui.IsItemHovered()) then imgui.SetTooltip('Create, rename or delete groups'); end
@@ -579,17 +638,20 @@ local function render_friends(m, now, rows)
     imgui.Separator();
 
     if (#rows == 0) then
+        ui.filter, ui.search_buf[1] = 'All', '';
         wrapped(C.dim, 'No friends yet. Type a character name above and press Add friend. If you both use this addon, add each other and press Verify once to see each other live.');
         return;
     end
+    view_bar(m.counts);
     local query = ui.search_buf[1] or '';
-    local searching = query:gsub('%s', '') ~= '';
+    local searching = ui.filter ~= 'All' or query:gsub('%s', '') ~= '';
     local shown = {};
     for _, row in ipairs(rows) do
-        if (util.matches(row.name, row.note, query, row.group)) then table.insert(shown, row); end
+        if (in_view(row, ui.filter) and util.matches(row.name, row.note, query, row.group, row.where, row.job_text)) then table.insert(shown, row); end
     end
     if (#shown == 0) then
-        wrapped(C.dim, ('No friends match "%s".'):format(query));
+        wrapped(C.dim, query ~= '' and ('No friends match "%s".'):format(query) or ('No friends in %s.'):format(ui.filter));
+        if (imgui.SmallButton('Show all friends')) then ui.filter, ui.search_buf[1] = 'All', ''; end
         return;
     end
     local can_link = relay_on(m);
@@ -599,12 +661,15 @@ local function render_friends(m, now, rows)
     local flags = bit.bor(ImGuiTableFlags_RowBg, ImGuiTableFlags_SizingFixedFit, ImGuiTableFlags_Resizable,
         ImGuiTableFlags_Hideable, ImGuiTableFlags_Sortable, ImGuiTableFlags_SortTristate);
     if (not styled) then flags = bit.bor(flags, ImGuiTableFlags_BordersH); end
-    if (imgui.BeginTable('##fl_table', 6, flags)) then
+    if (imgui.BeginTable(m.compact and '##fl_compact' or '##fl_table', m.compact and 3 or 6, flags)) then
         imgui.TableSetupColumn('Name', bit.bor(ImGuiTableColumnFlags_WidthFixed, ImGuiTableColumnFlags_NoHide), 100, 1);
-        imgui.TableSetupColumn('Status', ImGuiTableColumnFlags_WidthStretch, 0, 2);
-        imgui.TableSetupColumn('Where', ImGuiTableColumnFlags_WidthStretch, 0, 3);
-        imgui.TableSetupColumn('Job', ImGuiTableColumnFlags_WidthFixed, 90, 4);
-        imgui.TableSetupColumn('Note', ImGuiTableColumnFlags_WidthStretch, 0.8, 5);
+        imgui.TableSetupColumn('Status', m.compact and bit.bor(ImGuiTableColumnFlags_WidthStretch, ImGuiTableColumnFlags_NoHide)
+            or ImGuiTableColumnFlags_WidthStretch, 1.4, 2);
+        if (not m.compact) then
+            imgui.TableSetupColumn('Where', ImGuiTableColumnFlags_WidthStretch, 1, 3);
+            imgui.TableSetupColumn('Job', ImGuiTableColumnFlags_WidthFixed, 90, 4);
+            imgui.TableSetupColumn('Note', ImGuiTableColumnFlags_WidthStretch, 0.8, 5);
+        end
         -- The buttons column sizes itself to fit its buttons.
         imgui.TableSetupColumn('##actions', bit.bor(ImGuiTableColumnFlags_WidthFixed, ImGuiTableColumnFlags_NoResize,
             ImGuiTableColumnFlags_NoHide, ImGuiTableColumnFlags_NoSort), 0, 6);
@@ -673,6 +738,9 @@ local INDENT = 10;
 local function settings_live(m, cfg)
     checkbox('Turn on live status', cfg.enabled, m.actions.set_enabled,
         'Shares your status with friends who also added you, through your relay.');
+    if (cfg.enabled) then
+        wrapped(C.dim, 'The relay receives friend names. Only verified friends who also added you can see your live status.');
+    end
     checkbox('Share my zone', cfg.share_zone, function (v) m.actions.set('share_zone', v); end);
     checkbox('Share my job and level', cfg.share_job, function (v) m.actions.set('share_job', v); end);
     checkbox('Share how long I\'ve been on and when I was last on', cfg.share_times, function (v) m.actions.set('share_times', v); end,
@@ -737,6 +805,8 @@ local function settings_window(m, opacity)
     imgui.PushItemWidth(160);
     if (imgui.SliderFloat('Opacity', op, 0.3, 1.0, '%.2f')) then m.actions.set_ui('opacity', op[1]); end
     imgui.PopItemWidth();
+    checkbox('Always use compact list', prefs.compact == true, function (v) m.actions.set_ui('compact', v); end,
+        'Stack zone, job and notes below status. Narrow windows use this layout automatically.');
     checkbox('Lock window position', prefs.locked == true, function (v) m.actions.set_ui('locked', v); end);
     checkbox('Hide during cutscenes and zoning', prefs.hide_busy ~= false, function (v) m.actions.set_ui('hide_busy', v); end,
         'The window and overlay step aside while the game is busy, then come back.');
@@ -836,7 +906,7 @@ function ui.render(m, now)
     local opacity = math.max(0.3, math.min(1.0, tonumber(prefs.opacity) or 0.92));
     local rows = build_rows(m, now);
 
-    imgui.SetNextWindowSize({ 760, 340 }, ImGuiCond_FirstUseEver);
+    imgui.SetNextWindowSize({ 820, 390 }, ImGuiCond_FirstUseEver);
     imgui.SetNextWindowSizeConstraints({ 400, 180 }, { FLT_MAX, FLT_MAX });
     -- NoNav: keys like Enter (used for game chat) shouldn't drive this window.
     local flags = ImGuiWindowFlags_NoNav;
@@ -947,11 +1017,16 @@ end
 
 -- Full: name, then zone and job (or when they were seen), in columns sized to the names.
 local function overlay_full(m, items, now)
-    local name_w = 0;
+    local name_w, zone_w = 0, 0;
     for _, it in ipairs(items) do
-        if (it.label == nil) then name_w = math.max(name_w, (imgui.CalcTextSize(it.name))); end
+        if (it.label == nil) then
+            name_w = math.max(name_w, (imgui.CalcTextSize(it.name)));
+            local zone = it.status.kind == 'nearby' and 'Nearby' or it.where;
+            zone_w = math.max(zone_w, (imgui.CalcTextSize(zone)));
+        end
     end
     local col = imgui.GetCursorPosX() + name_w + imgui.GetFontSize();
+    local detail_col = col + (zone_w > 0 and zone_w + imgui.GetFontSize() or 0);
     for _, it in ipairs(items) do
         if (it.label ~= nil) then
             text(C.dim, it.label);
@@ -959,19 +1034,22 @@ local function overlay_full(m, items, now)
             local st = it.status;
             local heard = st.kind == 'seen';
             overlay_name(m, it, now, true);
-            imgui.SameLine(col);
-            local where = (st.kind == 'nearby') and 'Nearby' or m.zone_name(st.zone);
-            if (where ~= nil) then
+            local where = st.kind == 'nearby' and 'Nearby' or it.where;
+            if (where ~= '') then
+                imgui.SameLine(col);
                 text(C.text, where);
-                imgui.SameLine();
             end
             if (heard) then
+                imgui.SameLine(detail_col);
                 text(C.dim, 'seen ' .. util.ago(st.t, now) .. (st.how and (' (' .. st.how .. ')') or ''));
             else
-                local job = util.job_string(st.job, st.lvl, st.sjob, st.slvl);
-                text(C.dim, job ~= '' and job or (where == nil and 'Online' or ''));
+                local job = it.job_text;
+                if (job ~= '' or where == '') then
+                    imgui.SameLine(detail_col);
+                    text(C.dim, job ~= '' and job or 'Online');
+                end
                 if (st.msg ~= nil) then
-                    imgui.SameLine();
+                    if (job == '' and where ~= '') then imgui.SameLine(detail_col); else imgui.SameLine(); end
                     text(C.recent, st.msg);
                 end
             end
@@ -1076,12 +1154,18 @@ function ui.render_overlay(m, now)
                     imgui.SameLine(0, 0);
                     text(C.dim, (', %d seen'):format(heard));
                 end
+                if (m.relay.stale) then imgui.SameLine(); text(C.recent, 'Live status stale'); end
                 if (minimized) then return; end
             else
                 text(C.label, 'Friends online');
+                imgui.SameLine();
+                text(C.online, tostring(confirmed));
+                if (heard > 0) then imgui.SameLine(); text(C.recent, ('%d seen'):format(heard)); end
+                if (m.relay.stale) then imgui.SameLine(); text(C.recent, 'Live status stale'); end
             end
+            imgui.Separator();
             if (#online == 0) then
-                imgui.TextDisabled('Nobody right now');
+                imgui.TextDisabled(m.relay.stale and 'No recent sightings' or 'Nobody right now');
                 return;
             end
             local items = overlay_sections(m, online);

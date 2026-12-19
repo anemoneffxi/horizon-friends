@@ -14,7 +14,7 @@
 
 addon.name    = 'friends';
 addon.author  = 'Anemone';
-addon.version = '2.1.1';
+addon.version = '2.2.0';
 addon.desc    = 'Friends list with last-seen, one-click search, and optional mutual live status.';
 addon.link    = '';
 
@@ -606,6 +606,7 @@ local function print_help()
         { '/fl pin <name>', 'Keep a friend at the top of the list. /fl unpin undoes it.' },
         { '/fl group <name> [group]', 'Put a friend in a group (no group takes them out).' },
         { '/fl groups [add | delete | rename]', 'List your groups, or add, delete or rename one.' },
+        { '/fl diagnose', 'Print a troubleshooting summary without names, addresses or keys.' },
         { '/fl overlay [min]', 'Show or hide the small overlay of online friends. "min" folds it to one line.' },
         { '/fl overlay size <70-150> | style <full | names | row> | seen <on | off>', 'Overlay text size, how compact it is, and whether friends seen recently show. Or right-click the overlay.' },
         { '/fl color <name>', 'Window color: navy, midnight, crimson, forest, bronze, violet, teal, slate, custom.' },
@@ -656,6 +657,18 @@ local function print_list()
         local extra = (#tags > 0 and (' [' .. table.concat(tags, ', ') .. ']') or '') .. (e2.note and (' (' .. e2.note .. ')') or '');
         say(('%s - %s%s'):format(row.name, table.concat(parts, ', '), extra));
     end
+end
+
+-- Only fixed labels and local counters: relay replies and error strings may contain private data.
+local function diagnose()
+    local r, cfg = fl.relay, fl.store:relay();
+    local age = r.last_ok > 0 and util.ago(r.last_ok, os.time()) or 'never';
+    local transport = cfg.url == '' and 'unset' or (cfg.url:match('^https://') and 'HTTPS' or 'HTTP');
+    say(('Friends %s | live: %s | state: %s | last sync: %s'):format(
+        addon.version, cfg.enabled and 'on' or 'off', r.stale and 'stale' or r.state, age));
+    say(('Transport: %s | CA bundle: %s | sync failures: %d | save: %s'):format(
+        transport, r.opts.cafile and 'present' or 'missing', r.failures,
+        fl.store.save_error and 'failed' or (fl.store.dirty and 'pending' or 'ok')));
 end
 
 local function print_relay()
@@ -837,6 +850,7 @@ ashita.events.register('command', 'fl_command', function (e)
     elseif (sub == 'remove' or sub == 'rm' or sub == 'del') then
         if (#args < 3) then return bad('Usage: /fl remove <name>'); end
         actions.remove(args[3]);
+    elseif (sub == 'diagnose') then diagnose();
     elseif (sub == 'list') then print_list();
     elseif (sub == 'sea' or sub == 'search') then
         local name = util.norm_name(args[3]);

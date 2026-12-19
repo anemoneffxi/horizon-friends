@@ -66,6 +66,7 @@ On Linux with Proton, the steps are the same. The addon is plain Lua, so there's
 | `/fl notify sound on` / `off` | Play a sound when a friend comes online |
 | `/fl notify pinned on` / `off` | Only alert (message and sound) for pinned friends |
 | `/fl sound [name]` | List the online sounds, or pick one (`/fl sound on` / `off` works too) |
+| `/fl diagnose` | Print local connection and save diagnostics without names, addresses, keys or status messages |
 | `/fl relay` | Show live-status settings and state |
 | `/fl relay on` / `off` | Turn live status on or off |
 | `/fl relay url <address>` | Set the relay address |
@@ -83,7 +84,11 @@ On Linux with Proton, the steps are the same. The addon is plain Lua, so there's
 
 `/friends` works anywhere `/fl` does.
 
-**In the window:** the **Note** column shows each friend's note. Click it to type one (Enter saves, clicking away cancels). Click a column header to sort by it, again to reverse, and a third time for the normal order (online first). Drag the edges between columns to resize them, and right-click the header row to hide columns you don't use; ImGui remembers all of this, like the window's size and position. The search box filters by name, note or group. Right-click a name to pin them to the top (pinned friends get a `*`), put them in a **Group**, block or remove them.
+**Quick views:** **All** shows your entire list. **Online** includes friends confirmed by live status or standing nearby. **Recent** shows other friends seen in the last ten minutes. **Pinned** includes pinned friends regardless of status. Counts describe the whole list before search. Filters temporarily expand matching groups without changing the overlay or saved group layout.
+
+**Compact list:** Narrow windows stack details under Status. For the same layout at any size, turn on **Settings ? Window ? Always use compact list**. Right-click a name to add a note in compact mode.
+
+**In the window:** the **Note** column shows each friend's note. Click it to type one (Enter saves, clicking away cancels). Click a column header to sort by it, again to reverse, and a third time for the normal order (online first). Drag the edges between columns to resize them, and right-click the header row to hide columns you don't use; ImGui remembers all of this, like the window's size and position. The search box filters the selected view by name, note, group, zone or job. Click **x** beside it to clear the search. Right-click a name to pin them to the top (pinned friends get a `*`), put them in a **Group**, block or remove them.
 
 **Groups:** click **Groups** next to the search box to create a group, then right-click a name and choose **Group** to put someone in it (typing a new name there creates the group too). In the Groups panel, each group has **Rename** and **Delete** buttons; deleting a group with people in it asks once, and its members move to **Other**. Groups stay until you delete them, even when empty.
 

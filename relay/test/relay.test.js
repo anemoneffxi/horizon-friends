@@ -2,7 +2,8 @@
 // Run with: npm test
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -78,8 +79,9 @@ async function link(from, to) {
 before(async () => {
   persistDir = mkdtempSync(join(tmpdir(), "relay-test-"));
   proc = spawn(
-    new URL("../node_modules/.bin/wrangler", import.meta.url).pathname,
+    process.execPath,
     [
+      fileURLToPath(new URL("../node_modules/wrangler/bin/wrangler.js", import.meta.url)),
       "dev", "--ip", "127.0.0.1", "--port", String(PORT), "--persist-to", persistDir, "--log-level", "warn",
       "--var", `ADMIN_KEY:${ADMIN}`, "--var", `RELAY_KEY:${RELAY_KEY}`,
       "--var", "ONLINE_TTL_S:3", "--var", "MIN_SYNC_MS:500", "--var", "CODE_TTL_S:4",
@@ -89,10 +91,11 @@ before(async () => {
       "--var", "LATEST_ADDON_VERSION:2.0.1", "--var", "UPDATE_URL:https://example.com/friends",
     ],
     {
-      cwd: new URL("..", import.meta.url).pathname,
+      cwd: fileURLToPath(new URL("..", import.meta.url)),
+      windowsHide: true,
       env: { ...process.env, WRANGLER_SEND_METRICS: "false", CI: "1", CLOUDFLARE_CF_FETCH_ENABLED: "false" },
       stdio: ["ignore", "pipe", "pipe"],
-      detached: true, // own process group, so we can stop wrangler and workerd together
+      detached: process.platform !== "win32", // own process group, so we can stop wrangler and workerd together
     }
   );
   let log = "";
@@ -110,13 +113,17 @@ before(async () => {
 after(() => {
   if (proc) {
     try {
-      process.kill(-proc.pid, "SIGTERM");
+      if (process.platform === "win32") {
+        if (proc.exitCode === null) spawnSync("taskkill.exe", ["/PID", String(proc.pid), "/T", "/F"], { windowsHide: true });
+      } else {
+        process.kill(-proc.pid, "SIGTERM");
+      }
     } catch {}
     proc.stdout.destroy();
     proc.stderr.destroy();
     proc.unref();
   }
-  rmSync(persistDir, { recursive: true, force: true });
+  rmSync(persistDir, { recursive: true, force: true, maxRetries: 5 });
 });
 
 const anemone = player("Anemone", "10.0.0.1");
@@ -130,7 +137,7 @@ const seleneWhere = { zone: 230, job: 6, lvl: 70, sjob: 13, slvl: 35 };
 test("health, versions and the relay key", async () => {
   const health = await (await fetch(`${BASE}/v2/health`)).json();
   assert.equal(health.ok, true);
-  assert.equal(health.version, "2.1.1");
+  assert.equal(health.version, "2.2.0");
   assert.equal(health.relay_key_required, true);
   assert.equal(health.min_addon, "2.0.0");
   assert.equal(health.latest_addon, "2.0.1");

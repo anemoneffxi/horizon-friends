@@ -80,7 +80,7 @@ local imgui = {
     PushStyleVar = function (idx, v) assert(type(idx) == 'number' and (type(v) == 'number' or (type(v) == 'table' and #v == 2))); push('Var'); end,
     PopStyleVar = function (n) for _ = 1, (n or 1) do pop('Var'); end end,
     GetWindowPos = function () return 100, 100; end,
-    GetWindowSize = function () return 600, 330; end,
+    GetWindowSize = function () return ui.width or 820, 390; end,
     GetCursorScreenPos = function () return 110, 120; end,
     GetWindowDrawList = function () return drawlist; end,
     ColorConvertFloat4ToU32 = function (c) color(c); ui.last_color = c; return 0xFF000000; end,
@@ -119,7 +119,9 @@ local imgui = {
     EndTabItem = function () pop('TabItem'); end,
     BeginTable = function (id, cols, flags)
         assert(type(id) == 'string' and type(cols) == 'number' and type(flags) == 'number');
-        if (id == '##fl_table') then assert(cols == 6); ui.table_flags = flags; else assert(cols == 1); rec('table:' .. id); end
+        if (id == '##fl_table') then assert(cols == 6); ui.table_flags = flags;
+        elseif (id == '##fl_compact') then assert(cols == 3); rec('compact table');
+        else assert(cols == 1); rec('table:' .. id); end
         push('Table');
         return true;
     end,
@@ -396,11 +398,62 @@ check('chat zone resolved', shows("Southern San d'Oria"));
 check('nearby shown', shows('^Nearby$') and shows('Lower Jeuno'));
 check('no sighting for Carl', shows('No sightings yet'));
 
+-- Filters combine with search without changing the saved list.
+do
+    local function click(label)
+        ui.clicks[label] = true;
+        frames(1);
+        ui.clicks[label] = nil;
+    end
+    click('Online 1###fl_view_Online');
+    check('online includes nearby, not recent', shows('row:Bob') and not shows('row:Selene') and not shows('row:Carl'));
+    click('Recent 1###fl_view_Recent');
+    check('recent excludes confirmed online', shows('row:Selene') and not shows('row:Bob'));
+    ui.inputs['##fl_search'] = 'bob';
+    frames(1);
+    ui.inputs['##fl_search'] = nil;
+    check('search respects the active filter', shows('No friends match') and not shows('row:Bob'));
+    click('x##fl_clear_search');
+    check('clear search keeps filter', shows('row:Selene') and not shows('row:Bob'));
+    click('Pinned 0###fl_view_Pinned');
+    check('empty view has reset', shows('No friends in Pinned') and shows('Show all friends'));
+    click('Show all friends');
+    ui.width = 400;
+    frames(1);
+    check('compact list keeps details and actions', shows('compact table') and shows('row:Bob') and shows('row:Carl')
+        and shows("Southern San d'Oria") and shows('%[Tell%]') and shows('%[Sea%]'));
+    ui.width = nil;
+    frames(1);
+    check('wide list returns after resize', not shows('compact table') and shows('row:Bob'));
+end
+
 -- Party member with job info.
 game.members[1] = { active = 1, name = 'Carl', zone = 100, job = 1, lvl = 50, sjob = 2, slvl = 25 };
 socket.sleep(2.1);
 frames(2);
 check('party sighting with job', shows('WAR50/MNK25') and shows('West Ronfaure'));
+
+ui.inputs['##fl_search'] = 'ronfaure';
+frames(1);
+check('search by zone', shows('row:Carl') and not shows('row:Bob'));
+ui.inputs['##fl_search'] = 'mnk';
+frames(1);
+check('search by job', shows('row:Carl') and not shows('row:Selene'));
+ui.inputs['##fl_search'] = '';
+frames(1);
+ui.inputs['##fl_search'] = nil;
+ui.tab = 'Settings';
+ui.checks['Always use compact list'] = true;
+frames(1);
+ui.tab = 'Friends';
+frames(1);
+check('compact override keeps job at full width', shows('compact table') and shows('WAR50/MNK25'));
+ui.tab = 'Settings';
+ui.checks['Always use compact list'] = false;
+frames(1);
+ui.tab = 'Friends';
+frames(1);
+check('automatic layout restored', not shows('compact table'));
 
 -- Buttons and menu actions.
 ui.clicks['Sea'] = true;
@@ -545,6 +598,19 @@ command('/fl list');
 check('/fl list prints rows', said('Selene %- seen') and said('Bob %- nearby'), table.concat(chatlog, ' | '));
 command('/fl help');
 check('/fl help', said('/fl relay forget'));
+
+-- Overlay stays independent of the main list's view.
+command('/fl overlay');
+ui.clicks['Pinned 0###fl_view_Pinned'] = true;
+frames(1);
+ui.clicks['Pinned 0###fl_view_Pinned'] = nil;
+check('main filter leaves overlay intact', shows('No friends in Pinned') and shows('^Bob$') and shows('^Friends online$'));
+ui.clicks['Show all friends'] = true;
+frames(1);
+ui.clicks['Show all friends'] = nil;
+command('/fl overlay');
+frames(1);
+check('all rows restored', shows('row:Bob') and shows('row:Selene') and not shows('^Friends online$'));
 
 -- 4. Turn on live status against the local relay.
 local server = ('smoke%d.test'):format(os.time());
@@ -933,6 +999,15 @@ frames(1);
 check('the Settings checkbox is the same switch', shows('^%[Your status: Invisible##fl_status_btn%]$'), table.concat(ui.texts, ' | '));
 command('/fl relay');
 check('/fl relay shows it', said('Your status: Invisible'));
+do
+    local start = #chatlog + 1;
+    command('/fl diagnose');
+    local report = table.concat(chatlog, ' ', start);
+    check('diagnostics show sync and save state', report:find('last sync:') and report:find('save:'));
+    for _, private in ipairs({ server, '127.0.0.1', 'test-relay-key', 'Selene', 'Invisible' }) do
+        check('diagnostics omit ' .. private, not report:find(private, 1, true));
+    end
+end
 command('/fl status off');
 frames(1);
 check('/fl status off makes you visible', shows('^%[Set status%]$'));

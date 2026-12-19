@@ -187,6 +187,7 @@ function relay:send_offline(ctx)
 end
 
 function relay:reset()
+    self.last_ok = 0;
     self.statuses, self.pending, self.first_sync = {}, {}, true;
     self.stale, self.capped, self.max_friends, self.capped_told = false, nil, nil, false;
 end
@@ -587,7 +588,7 @@ function relay:forget(ctx, cb)
     end;
 end
 
--- On unload/exit: tell the relay we left (waits up to 2 seconds).
+-- On unload/exit: tell the relay we left (one-second budget, no DNS lookup).
 function relay:shutdown(ctx)
     if (self.req ~= nil) then self.req:cancel(); self.req = nil; end
     local url, server, name = split_identity(self.online_as);
@@ -600,10 +601,10 @@ function relay:shutdown(ctx)
         relay_key = (ctx.cfg.key ~= '' and ctx.cfg.key) or nil,
     };
     http.run_blocking({
-        url = url .. '/v2/offline', method = 'POST', body = json.encode(body), timeout = 2,
+        url = url .. '/v2/offline', method = 'POST', body = json.encode(body), timeout = 1, cached_dns_only = true,
         cafile = url:match('^https://') and self.opts.cafile or nil,
         user_agent = 'ashita-friends/' .. tostring(self.opts.version),
-    }, 2);
+    }, 1);
 end
 
 return relay;

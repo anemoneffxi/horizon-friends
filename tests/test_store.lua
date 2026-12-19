@@ -139,6 +139,24 @@ f = io.open(path, 'wb'); f:write('{"friends": {"Bob"'); f:close(); -- damaged
 rec = store.new(path, '/nonexistent/defaults.json');
 check('damaged save: kept aside as .bad, and a good copy loaded', read(path .. '.bad') ~= nil and rec:is_friend('Dee'));
 
+-- Simulate running out of space when restoring the only valid copy.
+for _, suffix in ipairs({ '.tmp', '.bak' }) do
+    os.remove(path);
+    os.remove(path .. '.tmp');
+    os.remove(path .. '.bak');
+    write(path .. suffix, { friends = { Dee = { added = 3 } } });
+    rec = store.new(path, '/nonexistent/defaults.json');
+    io.open = function (p, mode)
+        local file = real_open(p, mode);
+        if (mode ~= 'wb') then return file; end
+        return { write = function () return nil, 'disk full'; end, close = function () return file:close(); end };
+    end
+    local saved = rec:save();
+    io.open = real_open;
+    check('failed recovery preserves ' .. suffix, not saved and store.new(path, '/nonexistent/defaults.json'):is_friend('Dee'));
+    check('recovery retry restores primary from ' .. suffix, rec:save() and read(path):find('"Dee"') ~= nil);
+end
+
 os.execute('rm -rf "' .. DIR .. '"');
 print(('%d passed, %d failed'):format(passed, fails));
 os.exit(fails == 0 and 0 or 1);

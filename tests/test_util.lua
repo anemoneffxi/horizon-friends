@@ -28,6 +28,8 @@ eq('group never ends on half a character', util.clean_group(('a'):rep(19) .. A .
 eq('cut_chars mixed widths', util.cut_chars('é' .. A .. 'xyz', 3), 'é' .. A .. 'x');
 eq('cut_chars shorter string unchanged', util.cut_chars('abc', 10), 'abc');
 eq('cut_chars empty', util.cut_chars('', 5), '');
+eq('search by zone', util.matches('Bob', nil, 'jeuno', nil, 'Lower Jeuno'), true);
+eq('search by subjob', util.matches('Bob', nil, 'mnk', nil, nil, 'WAR50/MNK25'), true);
 eq('search empty matches all', util.matches('Selene', nil, '  '), true);
 eq('search by name, any case', util.matches('Selene', nil, 'LEN'), true);
 eq('search by note', util.matches('Bob', 'PLD main', 'pld'), true);

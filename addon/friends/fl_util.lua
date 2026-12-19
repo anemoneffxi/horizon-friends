@@ -85,12 +85,14 @@ end
 --[[
 * True when a friend matches the search box (part of the name, note or group, any case).
 --]]
-function util.matches(name, note, query, group)
+function util.matches(name, note, query, group, zone, job)
     query = (query or ''):gsub('^%s+', ''):gsub('%s+$', ''):lower();
     if (query == '') then return true; end
     if (name:lower():find(query, 1, true)) then return true; end
     if (note ~= nil and note:lower():find(query, 1, true) ~= nil) then return true; end
-    return group ~= nil and group:lower():find(query, 1, true) ~= nil;
+    if (group and group:lower():find(query, 1, true)) then return true; end
+    if (zone and zone:lower():find(query, 1, true)) then return true; end
+    return job ~= nil and job:lower():find(query, 1, true) ~= nil;
 end
 
 -- The main job's short name (WHM), or nil.

@@ -30,7 +30,7 @@ invocation_logs = false
 # redeploy: older copies show "update available". Raise MIN_ADDON_VERSION only when old
 # copies must stop working (they'll be told to update).
 MIN_ADDON_VERSION = "2.0.0"
-LATEST_ADDON_VERSION = "2.1.1"
+LATEST_ADDON_VERSION = "2.2.0"
 # Where players download the addon (must start with https://). Shown with update notices.
 UPDATE_URL = "https://github.com/anemoneffxi/horizon-friends/releases/latest"
 
