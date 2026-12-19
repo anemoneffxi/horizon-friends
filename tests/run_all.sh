@@ -13,12 +13,10 @@ echo "== relay: end-to-end tests"
 (cd relay && npm test --silent) || FAIL=1
 
 echo "== addon: helpers"
-luajit tests/test_util.lua | tail -1
-[ "${PIPESTATUS[0]}" -eq 0 ] || FAIL=1
+luajit tests/test_util.lua || FAIL=1
 
 echo "== addon: saved data"
-luajit tests/test_store.lua | tail -1
-[ "${PIPESTATUS[0]}" -eq 0 ] || FAIL=1
+luajit tests/test_store.lua || FAIL=1
 
 echo "== addon: HTTP client"
 # Throwaway test certificates (valid 2 days): make them if missing or about to expire.
@@ -33,8 +31,7 @@ grep -q "relay.test" /etc/hosts || echo "(add '127.0.0.1 relay.test wrong.test a
 setsid python3 tests/tls/server.py 19443 19080 > /tmp/friends-tls.log 2>&1 &
 PIDS+=($!)
 sleep 1.5
-luajit tests/test_http.lua 19443 19080 | tail -1
-[ "${PIPESTATUS[0]}" -eq 0 ] || FAIL=1
+luajit tests/test_http.lua 19443 19080 || FAIL=1
 
 echo "== addon: relay client + full addon in a fake Ashita"
 PERSIST=$(mktemp -d)
@@ -47,10 +44,8 @@ for _ in $(seq 1 120); do curl -sf http://127.0.0.1:18899/v2/health >/dev/null &
 # setsid may fork, so $! isn't reliable: look the relay up by its command line (it leads its own process group).
 RELAY_PID=$(pgrep -f -- "wrangler dev --ip 127.0.0.1 --port 18899" | head -1)
 [ -n "$RELAY_PID" ] && PIDS+=("$RELAY_PID")
-luajit tests/test_relay_client.lua 18899 | tail -1
-[ "${PIPESTATUS[0]}" -eq 0 ] || FAIL=1
-luajit tests/test_addon_smoke.lua 18899 | tail -1
-[ "${PIPESTATUS[0]}" -eq 0 ] || FAIL=1
+luajit tests/test_relay_client.lua 18899 || FAIL=1
+luajit tests/test_addon_smoke.lua 18899 || FAIL=1
 rm -rf "$PERSIST"
 
 for f in addon/friends/*.lua; do luajit -bl "$f" > /dev/null || { echo "syntax error: $f"; FAIL=1; }; done

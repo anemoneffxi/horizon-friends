@@ -662,7 +662,8 @@ end
 
 check('verify buttons for unlinked friends', shows('%[Verify%]'), table.concat(ui.texts, ' | '));
 check('update notice in the window', shows('Update available: 9%.0%.0'));
-check('update notice in chat', said('newer version of the friends addon is out %(9%.0%.0, you have 2%.1%.1'));
+local installed_version = addon.version:gsub('%.', '%%.');
+check('update notice in chat', said('newer version of the friends addon is out %(9%.0%.0, you have ' .. installed_version .. '%)'));
 command('/fl verify anemone');
 check("can't verify yourself", said("That's you"));
 
