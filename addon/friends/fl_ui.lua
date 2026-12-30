@@ -135,29 +135,34 @@ end
 local STATUS_PRESETS = { 'LFG', 'AFK', 'Busy' };
 
 -- Your own status message: shown next to your name for friends who share live status.
-local function status_control(m)
-    if (imgui.GetWindowSize() >= 580 and #(m.status_msg or '') < 28) then imgui.SameLine(); end
+local function status_control(m, overlay_limit)
+    if (not overlay_limit and imgui.GetWindowSize() >= 580 and #(m.status_msg or '') < 28) then imgui.SameLine(); end
+    local popup = overlay_limit and '##fl_ov_status_popup' or '##fl_status_popup';
     -- Invisible is Appear offline; it takes the place of a status message.
     local invisible = m.cfg.hidden == true;
     local current = invisible and 'Invisible' or m.status_msg;
     if (current ~= nil) then
         imgui.PushStyleColor(ImGuiCol_Text, invisible and C.pending or C.recent);
-        local clicked = imgui.SmallButton(('Your status: %s##fl_status_btn'):format(current));
+        local preview = overlay_limit and util.cut_chars(current, overlay_limit) or current;
+        if (preview ~= current) then preview = preview .. '...'; end
+        -- ImGui treats ## as the start of a hidden ID, even inside user text.
+        local label = (overlay_limit and 'Me: ' or 'Your status: ') .. preview:gsub('##', '# #');
+        local clicked = imgui.SmallButton(label .. '##fl_status_btn');
         imgui.PopStyleColor();
-        if (clicked) then imgui.OpenPopup('##fl_status_popup'); end
+        if (clicked) then imgui.OpenPopup(popup); end
         if (imgui.IsItemHovered()) then
-            imgui.SetTooltip(invisible and 'You appear offline to friends (you still see them). Click to change.'
+            imgui.SetTooltip(preview ~= current and current or invisible and 'You appear offline to friends (you still see them). Click to change.'
                 or 'Friends who share live status see this. Click to change.');
         end
         imgui.SameLine();
         if (imgui.SmallButton('x##fl_status_clear')) then m.actions.clear_status(); end
         if (imgui.IsItemHovered()) then imgui.SetTooltip(invisible and 'Appear online again' or 'Clear your status'); end
     elseif (imgui.SmallButton('Set status')) then
-        imgui.OpenPopup('##fl_status_popup');
+        imgui.OpenPopup(popup);
     elseif (imgui.IsItemHovered()) then
         imgui.SetTooltip('A short line friends see next to your name, like LFG or AFK. Or go Invisible.');
     end
-    if (imgui.BeginPopup('##fl_status_popup')) then
+    if (imgui.BeginPopup(popup)) then
         imgui.TextDisabled('Friends who share live status see it. It clears when you log out.');
         for i, preset in ipairs(STATUS_PRESETS) do
             if (i > 1) then imgui.SameLine(); end
@@ -194,7 +199,7 @@ local function relay_line(m, now)
         imgui.TextDisabled('Live status is off. You still get last-seen and search.');
     elseif (r.stale) then
         text(C.recent, 'Live status stale | Last update: ' .. util.ago(r.last_ok, now));
-        if (r.message) then wrapped(C.dim, r.message); end
+        if (r.message) then wrapped(C.dim, r:status_message(now)); end
     elseif (r.state == 'ok') then
         text(C.online, ('Live status on, updated %s'):format(util.ago(r.last_ok, now)));
         status_control(m); -- shows "Invisible" while you appear offline
@@ -204,7 +209,7 @@ local function relay_line(m, now)
     elseif (r.state == 'waiting' or r.state == 'connecting') then
         wrapped(C.recent, 'Live status: ' .. (r.message or 'connecting...'));
     else
-        wrapped(C.error, 'Live status: ' .. (r.message or 'error'));
+        wrapped(C.error, 'Live status: ' .. (r:status_message(now) or 'error'));
     end
     if (r.update ~= nil) then
         text(C.recent, ('Update available: %s (you have %s)'):format(r.update.latest, m.version or '?'));
@@ -1155,7 +1160,6 @@ function ui.render_overlay(m, now)
                     text(C.dim, (', %d seen'):format(heard));
                 end
                 if (m.relay.stale) then imgui.SameLine(); text(C.recent, 'Live status stale'); end
-                if (minimized) then return; end
             else
                 text(C.label, 'Friends online');
                 imgui.SameLine();
@@ -1163,6 +1167,11 @@ function ui.render_overlay(m, now)
                 if (heard > 0) then imgui.SameLine(); text(C.recent, ('%d seen'):format(heard)); end
                 if (m.relay.stale) then imgui.SameLine(); text(C.recent, 'Live status stale'); end
             end
+            if (m.cfg.enabled and m.cfg.url ~= '') then
+                if (minimized) then imgui.SameLine(); end
+                status_control(m, minimized and 10 or 22);
+            end
+            if (minimized) then return; end
             imgui.Separator();
             if (#online == 0) then
                 imgui.TextDisabled(m.relay.stale and 'No recent sightings' or 'Nobody right now');

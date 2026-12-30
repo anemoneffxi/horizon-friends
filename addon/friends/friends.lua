@@ -14,7 +14,7 @@
 
 addon.name    = 'friends';
 addon.author  = 'Anemone';
-addon.version = '2.2.0';
+addon.version = '2.2.1';
 addon.desc    = 'Friends list with last-seen, one-click search, and optional mutual live status.';
 addon.link    = '';
 
@@ -512,7 +512,7 @@ end
 
 function actions.retry()
     fl.relay:retry();
-    say('Retrying the relay now.');
+    say(fl.relay.cooldown and 'Retry queued until the relay cooldown ends.' or 'Retrying the relay now.');
 end
 
 function actions.save_relay(url, key, server)
@@ -669,6 +669,27 @@ local function diagnose()
     say(('Transport: %s | CA bundle: %s | sync failures: %d | save: %s'):format(
         transport, r.opts.cafile and 'present' or 'missing', r.failures,
         fl.store.save_error and 'failed' or (fl.store.dirty and 'pending' or 'ok')));
+    for i, s in ipairs(r.history) do
+        say(('Sync %d (%ds ago) | gap %s | online %d/%d sharing | under 1m %d/%d timed | newest drop last seen %s'):format(
+            i, math.max(0, os.time() - s.at), s.gap and (s.gap .. 's') or '-',
+            s.online, s.shared, s.recent, s.timed, s.youngest and (s.youngest .. 's ago at sync') or '-'));
+    end
+    if (r.last_zone_gap) then
+        say(('Last incomplete character read during zoning: %ds ago (offline report suppressed).'):format(
+            math.max(0, os.time() - r.last_zone_gap)));
+    end
+    local offline = r.last_offline;
+    if (offline) then
+        say(('Last offline report: %ds ago | %s | %s | zoning: %s'):format(
+            math.max(0, os.time() - offline.at), offline.reason, offline.result, offline.zoning and 'yes' or 'no'));
+    end
+    local s = r.history[1];
+    if (s and s.peak_ms) then
+        say(('Last sync (ms) | HTTP peak %.2f | DNS %.2f | TLS setup %.2f (%s) | parse/apply %.2f'):format(
+            s.peak_ms, s.dns_ms, s.tls_ms, s.reused_tls == nil and '-' or (s.reused_tls and 'reused' or 'new'), s.apply_ms));
+    elseif (s) then
+        say(('Last sync (ms) | parse/apply %.2f'):format(s.apply_ms));
+    end
 end
 
 local function print_relay()
@@ -682,7 +703,7 @@ local function print_relay()
     if (cfg.hidden) then say('Your status: Invisible'); elseif (fl.status_msg) then say('Your status: ' .. fl.status_msg); end
     say(('Alerts: friends online %s, link codes %s, login summary %s, sound %s'):format(cfg.notify and 'on' or 'off',
         cfg.notify_links and 'on' or 'off', cfg.notify_summary and 'on' or 'off', cfg.sound and 'on' or 'off'));
-    if (fl.relay.message) then say('State: ' .. fl.relay.message); end
+    if (fl.relay.message) then say('State: ' .. fl.relay:status_message(c.now)); end
     if (fl.relay.stale) then say("The relay hasn't answered for a while, so friends show their last known status."); end
     if (fl.relay.capped) then say(('Live status covers %d of your %d friends (linked and pinned ones first).'):format(fl.relay.capped.sent, fl.relay.capped.total)); end
     if (fl.relay.update) then say(('Update available: %s (you have %s)'):format(fl.relay.update.latest, addon.version)); end
@@ -973,12 +994,14 @@ ashita.events.register('d3d_present', 'fl_present', function ()
     if (fl.store == nil) then return; end
     local clock = socket.gettime();
     local now = os.time();
+    local resumed = fl.last_frame and clock - fl.last_frame >= 30;
+    fl.last_frame = clock;
 
     if (clock >= fl.next_me) then
         fl.next_me = clock + 0.5;
-        local ok, me = pcall(tracker.me);
-        fl.me = ok and me or { logged_in = false };
-        if (fl.me.logged_in) then fl.logged_out_at = nil; elseif (fl.logged_out_at == nil) then fl.logged_out_at = now; end
+        local ok, me = pcall(tracker.me, fl.me);
+        fl.me = ok and me or { logged_in = false, uncertain = true };
+        if (fl.me.logged_in or fl.me.zoning) then fl.logged_out_at = nil; elseif (fl.logged_out_at == nil) then fl.logged_out_at = now; end
         if (fl.status_msg ~= nil and ((fl.me.logged_in and fl.me.name ~= fl.status_owner)
                 or (fl.logged_out_at ~= nil and now - fl.logged_out_at > 10))) then
             fl.status_msg, fl.status_owner = nil, nil; -- statuses last one session
@@ -994,6 +1017,7 @@ ashita.events.register('d3d_present', 'fl_present', function ()
     end
 
     local c = ctx();
+    c.resumed = resumed;
     local ok, err = pcall(fl.relay.tick, fl.relay, c);
     if (not ok and fl.relay.message ~= tostring(err)) then
         fl.relay.state, fl.relay.message = 'error', tostring(err);
@@ -1012,7 +1036,7 @@ ashita.events.register('d3d_present', 'fl_present', function ()
     if (fl.prefill ~= nil) then tick_prefill(now); end
 
     -- Step aside during cutscenes, NPC conversations and zoning (unless turned off).
-    local busy = fl.store.data.ui.hide_busy ~= false and fl.me.logged_in and (fl.me.zoning or fl.me.event);
+    local busy = fl.store.data.ui.hide_busy ~= false and (fl.me.zoning or (fl.me.logged_in and fl.me.event));
     if (not busy and (fl.window[1] or fl.store.data.ui.overlay)) then
         local groups, group_counts = fl.store:groups();
         local model = {

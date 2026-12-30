@@ -85,6 +85,33 @@ req, worst = drive({ url = ('https://relay.test:%d/json'):format(HTTPS), timeout
 check('https verified GET', req.ok and req.status == 200 and #req.body > 20000, req.err);
 check('https steps never block', worst < 0.05, worst);
 
+-- Context reuse must not bypass trust changes, even when the path stays the same.
+do
+    local ssl = package.loaded['socket.ssl'] or require('ssl');
+    local path = os.tmpname();
+    local src = assert(io.open(CA, 'rb'));
+    local pem = src:read('*a'); src:close();
+    local function replace(contents)
+        local f = assert(io.open(path, 'wb'));
+        assert(f:write(contents)); assert(f:close());
+    end
+    local function fetch()
+        return drive({ url = ('https://relay.test:%d/json'):format(HTTPS), timeout = 5, cafile = path });
+    end
+    replace(pem);
+    local first, second = fetch(), fetch();
+    check('first handshake verifies with a new context', first.ok and not first.reused_tls);
+    check('repeat connection reuses verified context when supported',
+        second.ok and second.reused_tls == (type(ssl.newcontext) == 'function'));
+    check('HTTP timing available', second.peak_ms ~= nil and second.dns_ms ~= nil and second.tls_ms ~= nil);
+    replace('not a certificate');
+    check('a damaged CA file is rejected even after a good request', not fetch().ok);
+    replace(pem);
+    check('a repaired CA file works again', fetch().ok);
+    os.remove(path);
+    check('a removed CA file cannot be bypassed by the cache', not fetch().ok);
+end
+
 req = drive({ url = ('https://a.wild.test:%d/chunked'):format(HTTPS), timeout = 5, cafile = CA });
 check('https wildcard SAN accepted', req.ok and req.body:find('"chunked": true') ~= nil, req.err);
 

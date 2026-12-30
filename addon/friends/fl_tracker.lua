@@ -19,15 +19,14 @@ local function truthy(v)
     return v == true or (type(v) == 'number' and v ~= 0);
 end
 
--- Your own character, or { logged_in = false } on the title/character screens.
-function tracker.me()
-    local mm = AshitaCore:GetMemoryManager();
-    local party, player = mm:GetParty(), mm:GetPlayer();
-    if (player:GetLoginStatus() ~= 2 or party:GetMemberIsActive(0) == 0) then
+local function read_character(mm, player, zoning)
+    if (player:GetLoginStatus() ~= 2) then
         return { logged_in = false };
     end
+    local party = mm:GetParty();
+    if (party:GetMemberIsActive(0) == 0) then return { logged_in = false, uncertain = true }; end
     local name = util.norm_name(party:GetMemberName(0));
-    if (name == nil) then return { logged_in = false }; end
+    if (name == nil) then return { logged_in = false, uncertain = true }; end
     -- Status 4 is the game's "event" state: cutscenes and talking to NPCs.
     local in_event = false;
     pcall(function ()
@@ -40,7 +39,7 @@ function tracker.me()
     return {
         logged_in = true,
         event = in_event,
-        zoning = truthy(player:GetIsZoning()),
+        zoning = zoning,
         name = name,
         server_id = party:GetMemberServerId(0),
         zone = party:GetMemberZone(0),
@@ -49,6 +48,25 @@ function tracker.me()
         sjob = player:GetSubJob(),
         slvl = player:GetSubJobLevel(),
     };
+end
+
+-- The party table may be unavailable while the next area loads. Keep the
+-- zoning flag even if the login state, slot, name or other reads fail.
+function tracker.me(previous)
+    local mm = AshitaCore:GetMemoryManager();
+    local player = mm:GetPlayer();
+    if (not truthy(player:GetIsZoning())) then
+        local me = read_character(mm, player, false);
+        -- The login and zoning flags may change a sample apart. Confirm a
+        -- dropped login on the next half-second read before reporting it.
+        if (not me.logged_in and previous and (previous.logged_in or previous.zoning)) then
+            me.uncertain = true;
+        end
+        return me;
+    end
+    local ok, me = pcall(read_character, mm, player, true);
+    if (ok and me.logged_in) then return me; end
+    return { logged_in = false, uncertain = true, zoning = true };
 end
 
 function tracker.zone_name(id)

@@ -71,6 +71,225 @@ local function player(name, zone, job, lvl, opts)
     return p;
 end
 
+-- Deterministic snapshots with the relay clock deliberately different from
+-- the local clock. Respect actual offline results, even when everyone drops.
+do
+    local r = Relay.new({ version = '2.2.1' });
+    local me = { logged_in = true, name = 'Viewer' };
+    local cfg = { enabled = true, url = 'http://127.0.0.1:9' };
+    local c = { cfg = cfg, server = SERVER, me = me, store = { token = function () return 'dummy'; end } };
+    local id = cfg.url .. '|' .. SERVER .. '|Viewer';
+    r.identity = id;
+    local function reply(t, online, since)
+        local rows = {};
+        for _, who in ipairs({ 'Alpha', 'Bravo' }) do
+            rows[#rows+1] = {name = who, linked = true, sharing = true, online = online,
+                last_seen = 4000, since = since};
+        end
+        c.now = t;
+        r:handle('sync', {ok = true, status = 200, body = json.encode({
+            friends = rows, now = t + 3000, interval = online and 60 or 120
+        })}, { identity = id }, c);
+    end
+    reply(1000, true, 3000);
+    check('normal interval with two friends online', r.next_sync == 1060 and r.history[1].online == 2);
+    reply(1160, false);
+    check('fresh offline reply takes effect immediately', not r.stale and not r.statuses.Alpha.online and not r.statuses.Bravo.online);
+    check('one early check after all go offline', r.next_sync == 1180 and r.history[1].youngest == 160);
+    reply(1180, false);
+    check('extra check preserves original idle deadline', r.next_sync == 1280);
+    reply(1300, true, 4290);
+    check('new sessions use server time and no invented uptime', #r.history == 3 and r.history[1].recent == 2
+        and r.history[1].timed == 2 and r.history[1].gap == 120 and r.statuses.Alpha.since == 4290);
+    r.unlink_check = false;
+    c.now, c.me = 1301, { logged_in = false, uncertain = true };
+    r:tick(c);
+    check('one incomplete read does not send offline', r.req == nil and r.online_as == id);
+    c.now, c.me = 1302, me;
+    r:tick(c);
+    check('recovery keeps existing identity and timer', r.online_as == id and not r.uncertain_since and r.req == nil);
+    c.now, c.me = 1303, { logged_in = false, uncertain = true };
+    r:tick(c);
+    c.now = 1306;
+    r:tick(c);
+    check('a sustained loss does send offline', r.req_kind == 'offline' and r.req ~= nil and r.online_as == nil);
+    check('offline diagnostic records missing data', r.last_offline.reason == 'character data unavailable'
+        and r.last_offline.result == 'pending' and r.last_offline.at == 1306);
+    r.req:cancel(); r.req = nil;
+    r:handle('offline', {ok = false}, nil, c);
+    check('a failed offline report is not shown as accepted', r.last_offline.result == 'failed');
+    r:reset();
+    check('reset clears previous sync diagnostics', #r.history == 0);
+    -- If our character vanishes while the game is loading, the relay should
+    -- get neither an offline message nor a new heartbeat from a guessed name.
+    local function begin_load()
+        cfg.enabled, cfg.hidden = true, false;
+        r:reset();
+        r.identity = id;
+        reply(1400, true, 4250);
+        r.unlink_check = false;
+        c.now, c.me = 1458, { logged_in = false, uncertain = true, zoning = true };
+        r:tick(c);
+    end
+    local function sent_offline()
+        local ok = r.req_kind == 'offline' and r.req ~= nil and r.online_as == nil;
+        if (r.req) then r.req:cancel(); r.req = nil; end
+        return ok;
+    end
+    begin_load();
+    c.now = 1470;
+    r:tick(c);
+    check('12 second zoning gap across a scheduled sync sends nothing',
+        r.online_as == id and r.req == nil and r.last_zone_gap == 1470 and not r.uncertain_since);
+    c.now, c.me = 1471, me;
+    r:tick(c);
+    check('overdue sync resumes on a valid character after loading', r.req_kind == 'sync' and r.req ~= nil and r.online_as == id);
+    if (r.req) then r.req:cancel(); r.req = nil; end
+    begin_load();
+    c.now, c.me = 1466, { logged_in = false };
+    r:tick(c);
+    check('confirmed logout after zoning is sent immediately', sent_offline());
+    begin_load();
+    cfg.hidden = true;
+    r:tick(c);
+    check('Invisible during an incomplete zoning read sends offline', sent_offline());
+    check('offline diagnostic includes loading flag', r.last_offline.reason == 'appearing offline' and r.last_offline.zoning);
+    begin_load();
+    cfg.enabled = false;
+    r:tick(c);
+    check('disabling live status mid-load sends offline', sent_offline());
+    check('disabling has its own offline reason', r.last_offline.reason == 'live status disabled');
+    r:reset();
+    check('zoning diagnostic is cleared on reset', r.last_zone_gap == nil);
+end
+
+-- Post-zone job data can arrive after the name and zone are usable.
+-- Observe exactly what the client would send without waiting on the network.
+do
+    local cfg, me, r, sent, c;
+    local function tick(t)
+        c.now = t;
+        r:tick(c);
+        if (r.req) then r:tick(c); end
+    end
+    local function enter(has_sub)
+        cfg = { enabled = true, url = 'http://local.test', key = '', share_job = true, share_zone = true, share_times = true };
+        me = { logged_in = true, name = 'Alpha', zone = 236, job = 18, lvl = 64, sjob = has_sub and 1 or 0, slvl = has_sub and 32 or 0 };
+        c = { cfg = cfg, me = me, server = SERVER, friends = {}, store = {
+            token = function() return 'test'; end, pending_unlinks = function() return {}; end } };
+        r, sent = Relay.new({ version = '2.2.1' }), {};
+        function r:request(ctx, path, body)
+            sent[#sent+1] = { at = ctx.now, path = path, body = body };
+            return { ok = true, status = 200, body = '{"interval":60,"friends":[]}', step = function() return true; end };
+        end
+        tick(1000);
+        me.zoning = true;
+        tick(1018);
+        me.zoning, me.zone = false, 234;
+        r:poke(1019);
+    end
+    enter(true);
+    me.job, me.lvl, me.sjob, me.slvl = 0, 0, 0, 0;
+    tick(1020);
+    check('new zone with unavailable job defers the sync without logout', #sent == 1 and r.online_as ~= nil);
+    me.job, me.lvl = 18, 64;
+    tick(1021);
+    check('previously present subjob gets time to load', #sent == 1);
+    me.sjob, me.slvl = 4, 32;
+    tick(1022);
+    local p = sent[2] and sent[2].body.presence;
+    check('new job is sent with new zone as soon as complete', #sent == 2 and p and p.zone == 234 and p.job == 18 and p.sjob == 4);
+    enter(false);
+    tick(1020);
+    check('a character without a subjob syncs normally', #sent == 2 and sent[2].body.presence.sjob == nil);
+    enter(true);
+    me.job, me.lvl = nil, nil;
+    tick(1020); tick(1024); tick(1025);
+    check('five second ceiling keeps online presence fresh without guessing a job',
+        #sent == 2 and sent[2].at == 1025 and sent[2].body.presence.online and sent[2].body.presence.job == nil);
+    me.job, me.lvl = 18, 64;
+    tick(1028); tick(1040);
+    check('late job waits until the next allowed sync', #sent == 2 and r.next_sync == 1041);
+    tick(1041); tick(1058);
+    check('late job gets one correction', #sent == 3 and sent[3].body.presence.job == 18 and r.next_sync == 1101);
+    enter(true);
+    me.lvl = 0;
+    tick(1020);
+    cfg.share_job = false;
+    tick(1021);
+    check('job privacy bypasses job grace and clears all job fields',
+        #sent == 2 and sent[2].body.presence.job == nil and sent[2].body.presence.sjob == nil and r.job_hint == nil);
+    enter(true);
+    me.slvl = 0;
+    tick(1020);
+    cfg.share_zone = false;
+    tick(1021);
+    check('withholding zone bypasses wait for a missing subjob level', #sent == 2 and sent[2].at == 1021 and sent[2].body.presence.zone == nil);
+    enter(true);
+    me.job = 0;
+    tick(1020);
+    cfg.hidden = true;
+    tick(1021);
+    check('Invisible takes priority during job recovery', #sent == 2 and sent[2].body.hidden and not sent[2].body.presence);
+    enter(true);
+    me.job = 0;
+    tick(1020);
+    me.logged_in = false;
+    tick(1021);
+    check('logout still sends offline while waiting for job data', #sent == 2 and sent[2].path == '/v2/offline' and not r.job_hint);
+
+    enter(true);
+    tick(1020); -- the old job looked valid on arrival
+    me.sjob, me.slvl = 4, 0;
+    tick(1022);
+    check('an incomplete subjob alone does not trigger a sync', r.next_sync == 1080);
+    me.slvl = 32;
+    tick(1023); tick(1035); tick(1036); tick(1037);
+    check('late subjob change triggers one rate-limited sync', #sent == 3 and sent[3].at == 1036
+        and sent[3].body.presence.sjob == 4 and r.next_sync == 1096);
+    me.job = 3;
+    tick(1055); tick(1056);
+    check('main job change in the same zone is shared', #sent == 4 and sent[4].body.presence.job == 3);
+    cfg.share_job, me.job = false, 6;
+    tick(1074); tick(1075);
+    check('private job change does not accelerate sync', #sent == 4 and not r.job_hint);
+
+    enter(true);
+    tick(1020);
+    c.resumed = true;
+    tick(1050);
+    c.resumed = false;
+    tick(1051); tick(1052);
+    check('resume refreshes once before the normal deadline', #sent == 3 and sent[3].at == 1051 and r.next_sync == 1111);
+    r:retry_later(1052, 'unreachable');
+    check('retry message counts down', r:status_message(1053):find('14s') and r:status_message(1066):find('1s'));
+    r:retry_later(1067, 'unreachable');
+    check('second short retry', r.next_sync == 1087);
+    for i = 1, 6 do r:retry_later(1090, 'unreachable'); end
+    check('long outages still back off', r.next_sync == 1390);
+    c.resumed = true;
+    tick(1130);
+    c.resumed = false;
+    tick(1131);
+    check('wake can recover from a long local backoff', #sent == 4 and r.failures == 0);
+    c.now = 1132;
+    r:handle('sync', {ok = true, status = 429, body = '{"retry_after":90}'}, {url = cfg.url}, c);
+    me.job, c.resumed = 1, true;
+    tick(1170);
+    c.resumed = false;
+    r:retry();
+    r:poke(1171);
+    tick(1222);
+    check('wake, manual retry and job updates respect server cooldown', #sent == 4 and r.next_sync == 1223);
+    tick(1223);
+    check('refresh at cooldown expiry uses current job', #sent == 5 and sent[5].body.presence.job == 1 and not r.cooldown);
+    r:handle('sync', {ok = true, status = 429, body = '{"retry_after":90}'}, {url = cfg.url}, c);
+    cfg.hidden = true;
+    tick(1224); tick(1225);
+    check('Invisible during cooldown uses offline without another sync', #sent == 6
+        and sent[6].path == '/v2/offline' and not r.online_as and r.next_sync == 1314);
+end
+
 local anemone = player('Anemone', 245, 3, 75);
 local selene = player('Selene', 230, 6, 70);
 
@@ -201,6 +420,8 @@ for _ = 1, 300 do selene.relay:tick(selene.ctx()); if (selene.relay.req == nil) 
 anemone.sync();
 check('logout shows offline', anemone.status('Selene').online == false and (anemone.status('Selene').last_seen or 0) > 0);
 check('logged-out client waits', selene.relay.state == 'waiting');
+check('relay accepted the logout report', selene.relay.last_offline.reason == 'logged out'
+    and selene.relay.last_offline.result == 'accepted');
 selene.me = { logged_in = true, name = 'Selene', zone = 230, job = 6, lvl = 70 };
 selene.sync();
 

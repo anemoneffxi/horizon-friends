@@ -1,4 +1,14 @@
-# Friends addon (Ashita v4)
+# Friends 2.2.1 for Ashita v4
+
+**Your status on the overlay:** With live status on, click **Set status** or your current **Me:** message to change it. Pick a preset or type a message and press Enter. Hover to read a shortened message. Click **x** to clear your status or leave Invisible mode. This works even when minimized.
+
+This update reduces repeated HTTPS setup work and handles incomplete character and job data during zoning. Each connection still checks the relay certificate and hostname. The first connection can take longer.
+
+**Updating from 2.2.0**  Close the game or unload Friends. Copy the files from the included `friends` folder into `HorizonXI/Game/addons/friends/`. Keep `HorizonXI/Game/config/addons/friends/friends.json`, which holds your friend list, links and settings. You can keep your custom sounds. If you maintain a custom `defaults.json`, keep your local copy. Load Friends and run `/fl diagnose` to confirm it reports `Friends 2.2.1`.
+
+The existing relay works with this update. For more reliable status after a zone change, the player changing zones needs the update. Long interruptions can still expire normally.
+
+Friends also refreshes after a long pause and when you change jobs without changing zones. If a timer resets, run `/fl diagnose` on the player whose timer reset. It shows recent syncs and the last offline report, if any, since loading the addon. An accepted report means the relay received it, not that your character actually logged out.
 
 Install:
 1. Copy this `friends` folder into `HorizonXI/Game/addons/`.

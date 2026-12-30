@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.2.1
+
+- View, set or clear your own live status from the overlay, even when minimized. Click your status to choose a preset, type a message or go Invisible.
+- Reuse TLS setup when the relay and certificate bundle are unchanged. Every connection still verifies the certificate chain and hostname. This reduces work on the game thread during repeated syncs.
+- Avoid reporting a logout when character data briefly disappears during zoning. Outside zoning, allow roughly three seconds for uncertain reads to recover. A confirmed logout, Invisible or disabling live status still takes priority.
+- Allow up to five seconds for incomplete job details after a zone change. If they arrive later, request a correction when the relay allows it. Job privacy and characters without subjobs are supported.
+- Send an earlier update when a shared main job or subjob changes, even in the same zone.
+- Refresh after a pause of 30 seconds or more, such as waking a Steam Deck. Show a retry countdown during outages and respect relay cooldowns.
+- Recheck once after 20 seconds if the last online friend disappears while sharing continues. Keep the original idle poll deadline and show the relay's current answer.
+- Add recent sync summaries, timing, zoning interruptions and the reason and result of the last offline report to `/fl diagnose`. These details stay in memory.
+- Keep existing settings, links and relay compatibility. The player changing zones needs the update for the outgoing status fixes. Extended outages can still end a session.
+
 ## 2.2.0
 
 **Friends window**

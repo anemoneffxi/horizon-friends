@@ -8,10 +8,11 @@
 * It gets back live status for friends who added you back AND whose install is
 * linked with yours. Linking takes one /tell: you send a friend a one-time code,
 * their addon sees it arrive from your character and confirms it with the relay.
-* Requests run in the background and never block the game.
+* Requests advance a step at a time from the frame callback.
 --]]
 
 local json = require('json');
+local clock = require('socket').gettime;
 local http = require('fl_http');
 local util = require('fl_util');
 
@@ -19,6 +20,7 @@ local relay = {};
 relay.__index = relay;
 
 local MIN_GAP = 16;    -- the relay accepts one sync per install every 15s
+local JOB_GRACE = 5;   -- allow the job fields to load after a zone transition
 local FAST_POLL = 20;  -- sync this often while waiting for a friend to confirm your code...
 local FAST_FOR = 180;  -- ...for this long after you got the code
 local MAX_JOBS = 5;
@@ -66,6 +68,7 @@ function relay.new(opts)
         state = 'off',      -- off | waiting | connecting | ok | error
         message = nil,
         last_ok = 0,
+        history = {}, -- three aggregate reply summaries, newest first, for /fl diagnose
         last_start = 0,
         next_sync = 0,
         interval = 60,
@@ -119,10 +122,19 @@ end
 
 function relay:retry_later(now, msg)
     self.failures = self.failures + 1;
-    local delay = math.min(300, 15 * 2 ^ (self.failures - 1));
+    -- Two short retries for brief outages, then back off up to five minutes.
+    local delay = math.min(300, math.max(15, 10 * 2 ^ (self.failures - 1)));
     self.next_sync = now + delay;
     self.state = 'error';
-    self.message = ('%s (retrying in %ds)'):format(msg, delay);
+    self.message = msg;
+end
+
+function relay:status_message(now)
+    if (self.state == 'error' and self.message and not self.blocked and
+        (self.failures > 0 or self.cooldown) and self.next_sync > now) then
+        return ('%s (retrying in %ds)'):format(self.message, self.next_sync - now);
+    end
+    return self.message;
 end
 
 function relay:block(msg)
@@ -136,13 +148,14 @@ function relay:retry()
     self.blocked = nil;
     self.failures = 0;
     self.reregs = 0;
-    self.next_sync = 0;
+    self.next_sync = self.cooldown or 0;
 end
 
 -- Ask for a sync soon (friends list, zone or privacy settings changed), within the relay's
 -- rate limit. A sync already on its way was built before the change, so another follows it.
 function relay:poke(now)
     self.next_sync = math.min(self.next_sync, math.max(now + 1, self.last_start + MIN_GAP));
+    if (self.cooldown) then self.next_sync = math.max(self.next_sync, self.cooldown); end
     if (self.req ~= nil) then self.poked = true; end
 end
 
@@ -177,16 +190,22 @@ end
 
 -- Tells the relay we went offline, with the token for the relay we were online on
 -- (which may not be the one in your settings anymore).
-function relay:send_offline(ctx)
+function relay:send_offline(ctx, reason)
     local url, server, name = split_identity(self.online_as);
+    self.job_hint = nil;
     self.online_as = nil;
     if (url == nil or url == '' or self:insecure(url)) then return; end
     local token = ctx.store:token(server, name, url);
     if (token == nil) then return; end
+    self.last_offline = { at = ctx.now, reason = reason, zoning = ctx.me.zoning, result = 'pending' };
     self:start('offline', ctx, '/v2/offline', { server = server, name = name, token = token }, nil, url);
+    if (not self.req) then self.last_offline.result = 'failed'; end
 end
 
 function relay:reset()
+    self.job_hint = nil;
+    self.idle_deadline = nil;
+    self.history, self.uncertain_since, self.last_zone_gap = {}, nil, nil;
     self.last_ok = 0;
     self.statuses, self.pending, self.first_sync = {}, {}, true;
     self.stale, self.capped, self.max_friends, self.capped_told = false, nil, nil, false;
@@ -284,10 +303,36 @@ function relay:apply(body, ctx)
     self.statuses, self.first_sync, self.stale = fresh, false, false;
 end
 
+-- Keep counts and timing only. Use the server's clock for the ages to avoid
+-- diagnosing time skew on the viewer's PC as a restarted session.
+local function summarize(statuses, old, server_now)
+    local s = { shared = 0, online = 0, recent = 0, timed = 0 };
+    for name, f in pairs(statuses) do
+        if (f.sharing) then
+            s.shared = s.shared + 1;
+            if (f.online) then
+                s.online = s.online + 1;
+                if (server_now and type(f.since) == 'number' and f.since <= server_now) then
+                    s.timed = s.timed + 1;
+                    if (server_now - f.since < 60) then s.recent = s.recent + 1; end
+                end
+            elseif (server_now and old[name] and old[name].online and type(f.last_seen) == 'number' and f.last_seen > 0) then
+                local age = math.max(0, server_now - f.last_seen);
+                s.youngest = math.min(s.youngest or age, age);
+            end
+        end
+    end
+    return s;
+end
+
 function relay:handle(kind, r, meta, ctx)
-    if (kind == 'offline') then return; end -- best effort; the relay also times people out
+    if (kind == 'offline') then
+        if (self.last_offline) then self.last_offline.result = r.ok and r.status == 200 and 'accepted' or 'failed'; end
+        return; -- best effort; the relay also times people out
+    end
     local now = ctx.now;
     if (not r.ok) then return self:retry_later(now, 'Relay unreachable: ' .. tostring(r.err)); end
+    local started = clock();
     local ok, body = pcall(json.decode, r.body or '');
     if (not ok or type(body) ~= 'table') then
         return self:retry_later(now, ('Relay sent an unexpected reply (HTTP %d)'):format(r.status or 0));
@@ -301,15 +346,41 @@ function relay:handle(kind, r, meta, ctx)
         return;
     end
     if (r.status == 200) then
+        local previous, old = self.history[1], self.statuses;
         self:apply(body, ctx);
+        local s = summarize(self.statuses, old, tonumber(body.now));
+        s.at = now;
+        s.gap = self.last_ok > 0 and now - self.last_ok or nil;
+        s.peak_ms, s.tls_ms, s.dns_ms = r.peak_ms, r.tls_ms or 0, r.dns_ms or 0;
+        s.reused_tls = r.reused_tls;
+        s.apply_ms = (clock() - started) * 1000;
+        table.insert(self.history, 1, s);
+        self.history[4] = nil;
         self.failures, self.reregs, self.state, self.message, self.last_ok = 0, 0, 'ok', nil, now;
         self.interval = math.max(MIN_GAP, tonumber(body.interval) or 60);
         self.next_sync = now + (self:waiting(now) and math.min(self.interval, FAST_POLL) or self.interval);
+        -- Respect the new snapshot immediately, including Invisible. When
+        -- the last online contact disappears, recheck once before going idle.
+        local deadline = self.idle_deadline;
+        self.idle_deadline = nil;
+        if (s.shared > 0 and s.online == 0) then
+            if (previous and previous.online > 0 and self.next_sync > now + FAST_POLL) then
+                self.idle_deadline = self.next_sync;
+                self.next_sync = now + FAST_POLL;
+            elseif (deadline and deadline > now) then
+                -- An extra poll shouldn't push the original idle poll later.
+                self.next_sync = math.min(self.next_sync, math.max(deadline, self.last_start + MIN_GAP));
+            end
+        end
         if (self.poked) then
             -- Something changed (a block, appearing offline...) after this sync was built.
             self.next_sync = math.min(self.next_sync, math.max(now + 1, self.last_start + MIN_GAP));
         end
+        if (meta.hidden and self.online_as) then
+            self.last_offline = { at = now, reason = 'appearing offline', result = 'accepted' };
+        end
         self.online_as = (not meta.hidden) and meta.identity or nil;
+        self.job_hint = meta.job_hint;
         self.unlink_check = true;
         if (self.capped ~= nil and not self.capped_told) then
             self.capped_told = true;
@@ -322,7 +393,9 @@ function relay:handle(kind, r, meta, ctx)
         return self:block(update_text(body, self.opts.version));
     end
     if (r.status == 429) then
-        self.next_sync = now + (tonumber(body.retry_after) or 15) + 1;
+        self.cooldown = now + math.max(1, math.ceil(tonumber(body.retry_after) or 15)) + 1;
+        self.cooldown_url, self.next_sync = meta.url, self.cooldown;
+        self.state, self.message = 'error', 'Relay rate limit reached.';
         if (err == 'too_many_adds') then
             self.state, self.message = 'error', "You've added a lot of names today. The relay will take the rest later.";
         end
@@ -454,6 +527,14 @@ function relay:send_unlink(ctx)
     end);
 end
 
+-- Some characters have no subjob. Only expect one if it is present now
+-- or was shared before this zone change. Never reuse old job values.
+local function job_ready(me, expect_sub)
+    if ((me.job or 0) <= 0 or (me.lvl or 0) <= 0) then return false; end
+    if ((me.sjob or 0) > 0) then return (me.slvl or 0) > 0; end
+    return not expect_sub;
+end
+
 --[[
 * Called every frame.
 * ctx = { now, cfg = store:relay(), me = tracker.me(), server, friends = { names }, store }
@@ -480,6 +561,15 @@ function relay:tick(ctx)
 
     local cfg, me = ctx.cfg, ctx.me;
     local on = cfg.enabled and cfg.url ~= '';
+    -- Handle the old request first: a timeout during sleep can be retried,
+    -- but a server-specified cooldown always takes priority over local changes.
+    if (self.cooldown and (now >= self.cooldown or cfg.url ~= self.cooldown_url)) then
+        self.cooldown, self.cooldown_url = nil, nil;
+    end
+    if (ctx.resumed and on and not self.blocked and not self.cooldown) then self:poke(now); end
+    if (not on or cfg.hidden or not cfg.share_job) then self.job_hint = nil; end
+    if (me.zoning and self.job_hint) then self.job_hint.loading = true; end
+    if (me.logged_in or not me.uncertain or not on or cfg.hidden) then self.uncertain_since = nil; end
     if (on and self:insecure(cfg.url)) then
         -- No way to check the relay's certificate: send nothing at all.
         if (#self.jobs > 0) then self:fail_jobs(CAFILE_MISSING); end
@@ -492,7 +582,7 @@ function relay:tick(ctx)
     if (self.req ~= nil) then return; end
 
     if (not on) then
-        if (self.online_as ~= nil) then return self:send_offline(ctx); end
+        if (self.online_as ~= nil) then return self:send_offline(ctx, 'live status disabled'); end
         if (self.identity ~= nil or next(self.statuses) ~= nil) then
             self:reset();
             self.identity = nil;
@@ -502,8 +592,30 @@ function relay:tick(ctx)
         return;
     end
 
+    -- The client already skips syncs during zoning. Don't report a logout
+    -- if the character becomes unreadable during the same load. No keepalive
+    -- is sent, so the relay's ordinary expiry still bounds this pause.
+    -- Offline has a separate endpoint: a sync cooldown must not delay hiding.
+    if (cfg.hidden and self.online_as and (me.zoning or self.cooldown)) then
+        return self:send_offline(ctx, 'appearing offline');
+    end
+    if (me.zoning and self.online_as) then
+        if (not me.logged_in) then
+            self.uncertain_since = nil;
+            self.last_zone_gap = now;
+            return;
+        end
+    end
     if (not me.logged_in) then
-        if (self.online_as ~= nil) then return self:send_offline(ctx); end
+        -- Allow a short retry for incomplete reads outside zoning.
+        if (me.uncertain and self.online_as and not cfg.hidden) then
+            self.uncertain_since = self.uncertain_since or now;
+            if (now - self.uncertain_since < 3) then return; end
+        end
+        if (self.online_as ~= nil) then
+            return self:send_offline(ctx, cfg.hidden and 'appearing offline' or
+                (me.uncertain and 'character data unavailable' or 'logged out'));
+        end
         self.state, self.message = 'waiting', 'Waiting for you to log in';
         return;
     end
@@ -511,7 +623,9 @@ function relay:tick(ctx)
     local identity = identity_of(cfg.url, ctx.server, me.name);
     if (identity ~= self.identity) then
         -- New character, server or relay address: the old relay hears we left (with its own token).
-        if (self.online_as ~= nil and self.online_as ~= identity) then return self:send_offline(ctx); end
+        if (self.online_as ~= nil and self.online_as ~= identity) then
+            return self:send_offline(ctx, 'character, server or relay changed');
+        end
         self:reset();
         self.identity, self.next_sync, self.failures, self.reregs = identity, 0, 0, 0;
     end
@@ -520,9 +634,34 @@ function relay:tick(ctx)
         self.unlink_check = false;
         self:send_unlink(ctx);
     end
-    if (now < self.next_sync or me.zoning) then return; end
+    if (self.cooldown) then self.next_sync = self.cooldown; return; end
+    if (me.zoning) then return; end
+    local prev = self.job_hint;
+    -- Compare a complete sample to the last successful publication. Schedule
+    -- once, not every frame: a failed correction must still respect backoff.
+    if (prev and not prev.scheduled and self.failures == 0 and job_ready(me, prev.expect_sub)
+        and (prev.repair or prev.job ~= me.job or prev.sjob ~= (me.sjob or 0))) then
+        prev.scheduled = true;
+        self:poke(now);
+    end
+    if (now < self.next_sync) then return; end
 
     local meta = { url = cfg.url, server = ctx.server, name = me.name, identity = identity, hidden = cfg.hidden };
+    if (cfg.share_job and not cfg.hidden) then
+        local arriving = prev and (prev.loading or prev.zone ~= me.zone);
+        local has_sub = (me.sjob or 0) > 0;
+        local expect_sub = has_sub or (arriving and prev.has_sub);
+        local incomplete = not job_ready(me, expect_sub);
+        -- Return to the frame loop until a fresh sample or the deadline.
+        -- A privacy change can still go out on its original schedule.
+        if (arriving and incomplete and prev.share_zone == cfg.share_zone and prev.share_times == cfg.share_times) then
+            prev.wait_from = prev.wait_from or now;
+            if (now - prev.wait_from < JOB_GRACE) then return; end
+        end
+        meta.job_hint = { zone = me.zone, job = me.job, sjob = me.sjob or 0,
+            has_sub = has_sub, expect_sub = expect_sub, repair = incomplete,
+            share_zone = cfg.share_zone, share_times = cfg.share_times };
+    end
     local token = ctx.store:token(ctx.server, me.name, cfg.url);
     if (token == nil) then
         self.state, self.message = 'connecting', 'Signing up ' .. me.name .. ' with the relay';

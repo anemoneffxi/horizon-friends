@@ -8,6 +8,10 @@ FFXI's built-in Friend List runs through PlayOnline, so it doesn't work on priva
 
 It works on any Ashita v4 server. It was built with HorizonXI in mind.
 
+**Version 2.2.1** reduces repeated TLS setup and improves status updates during zoning. See the [changelog](CHANGELOG.md) for details. To update an existing installation, unload Friends and copy the new files into the existing `HorizonXI/Game/addons/friends/` directory. Keep your separate `config/addons/friends/friends.json` file. Reload Friends and run `/fl diagnose` to check the version.
+
+This addon works with the existing relay. No Cloudflare deployment or new friend verification is needed. The [relay publishing instructions](relay/README.md#publishing-updates) describe the optional update notification for users of older versions.
+
 **Download:** get `friends-addon.zip` from the [latest release](https://github.com/anemoneffxi/horizon-friends/releases/latest).
 
 ```
@@ -53,7 +57,7 @@ On Linux with Proton, the steps are the same. The addon is plain Lua, so there's
 | `/fl groups rename "<old>" "<new>"` | Rename a group (renaming onto another group merges them) |
 | `/fl groups delete <group>` | Delete a group; its members move to Other |
 | `/fl overlay` | Show or hide a small box with just your online friends |
-| `/fl overlay min` | Fold the overlay down to one line, or open it up again |
+| `/fl overlay min` | Fold the overlay down to one line, keeping your live status controls, or open it up again |
 | `/fl overlay size <70-150>` | Overlay text size in percent (100 is normal) |
 | `/fl overlay style full` / `names` / `row` | How compact the overlay is: zone and job too, names only, or names in a row |
 | `/fl overlay seen on` / `off` | Whether the overlay includes friends seen in the last 10 minutes |
@@ -66,7 +70,7 @@ On Linux with Proton, the steps are the same. The addon is plain Lua, so there's
 | `/fl notify sound on` / `off` | Play a sound when a friend comes online |
 | `/fl notify pinned on` / `off` | Only alert (message and sound) for pinned friends |
 | `/fl sound [name]` | List the online sounds, or pick one (`/fl sound on` / `off` works too) |
-| `/fl diagnose` | Print local connection and save diagnostics without names, addresses, keys or status messages |
+| `/fl diagnose` | Check the installed version, recent syncs, TLS timing, zoning interruptions, last offline report and save state without names, addresses, keys or messages |
 | `/fl relay` | Show live-status settings and state |
 | `/fl relay on` / `off` | Turn live status on or off |
 | `/fl relay url <address>` | Set the relay address |
@@ -102,6 +106,8 @@ Once you have a group, the list splits into a section per group (A to Z, empty o
 
 ## Live status: how it works
 
+**Your status on the overlay:** With live status enabled, click **Set status** or **Me: …** to choose LFG, AFK, Busy or Invisible, or type a message and press Enter. Hover over a shortened message to read it in full. Click **x** to clear it. Clearing Invisible makes you visible again. These controls also work when the overlay is minimized.
+
 - **Add each other, then link once.** You `/fl add Selene`, Selene does `/fl add Anemone`. Then one of you clicks **Verify** next to the other's name while they're online. Your chat line gets something like `/tell Selene [friends] verify 7K2M9Q` (if the chat line is closed, it's filled in as soon as you open it with Space), and you press Enter to send it. Selene's addon sees the tell arrive from you and confirms it with the relay. From then on you see each other live. You only do this once per friend.
 - **If they haven't added you yet,** they see "Anemone wants to share live status" in a highlighted box at the top of their window, with **Add back**, **Block** and **Dismiss**. (Questions like this pulse for a few seconds when they first show up, and the window scrolls up to show them.) Add back adds you and confirms the code in one click.
 - **Why the tell?** Anyone could sign up on a relay under any character name. The tell is the proof: only the real Anemone can send a tell from Anemone. A fake sign-up under your name, or a friend's, never gets linked to anyone, so it sees nothing.
@@ -119,7 +125,8 @@ Once you have a group, the list splits into a section per group (A to Z, empty o
   - after you block someone, a request to remove your link with them
 
   Chat text and anything else about other players are never sent. The addon checks incoming tells only for the `[friends] verify` code.
-- **How often:** once a minute while a friend you share with is online, every 2 minutes while none of them are, and every 5 minutes while you aren't linked with anyone yet. Changing zones sends an update right away, and so do privacy changes (blocking someone, appearing offline, turning off sharing), within about 15 seconds.
+- **How often:** once a minute while a friend you share with is online, every 2 minutes while none of them are, and every 5 minutes while you aren't linked with anyone yet. Zone, shared job and privacy changes request an earlier update, subject to relay limits. After zoning, Friends waits up to 5 seconds for missing job details before sending the update.
+- **After a pause:** Friends requests a refresh when the game resumes after 30 seconds or more. The window counts down to the next retry after connection errors. A long pause or outage can still reset your online timer.
 - **If the relay can't be reached** for a few minutes, friends stop showing as online and show their last known status instead, with a note at the top of the window, until the relay answers again.
 - **Big lists:** the relay takes up to 200 names per character. Past that, live status covers 200 of them (linked friends first, then pinned ones) and you get a note saying so; everyone else still gets last seen and search.
 - **Where it's stored:** only on the relay, in the relay owner's Cloudflare account. `/fl relay forget` deletes your character's data from it. The relay also deletes characters that haven't been online for 90 days, or 14 days if they never linked with anyone.

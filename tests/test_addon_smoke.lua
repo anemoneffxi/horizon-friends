@@ -370,6 +370,32 @@ check('unrelated commands pass through', command('/sea all') == false);
 game.login = 1;
 frames(1);
 game.login = 2;
+do
+    local track = require('fl_tracker');
+    check('incomplete party slot is not a confirmed logout', track.me().uncertain == true);
+    game.login, game.zoning = 1, 1;
+    local first = track.me();
+    check('login status during zoning is inconclusive', first.uncertain and first.zoning and not first.logged_in);
+    game.login = 2;
+    local missing = track.me();
+    check('missing self slot keeps the loading flag', missing.zoning and not missing.logged_in);
+    game.members[0] = { active = 1, name = '' };
+    local unnamed = track.me();
+    check('missing character name keeps the loading flag', unnamed.zoning and not unnamed.logged_in);
+    local read = party.GetMemberIsActive;
+    party.GetMemberIsActive = function () error('missing party table'); end
+    local failed_read = track.me();
+    party.GetMemberIsActive = read;
+    check('party read exception during a load preserves zoning', failed_read.zoning and failed_read.uncertain and not failed_read.logged_in);
+    game.members[0], game.login = nil, 1;
+    game.zoning = 0;
+    local before = track.me({ logged_in = true });
+    local after = track.me(missing);
+    check('one login gap on either side of zoning is inconclusive', before.uncertain and after.uncertain);
+    check('a second logged-out sample confirms logout', not track.me(after).uncertain);
+    check('a clear logout is definitive', not track.me().logged_in and not track.me().uncertain);
+    game.login = 2;
+end
 game.members[0] = { active = 1, name = 'Anemone', zone = 245, id = 1234 };
 frames(2, 0.3);
 command('/fl add anemone');
@@ -605,6 +631,7 @@ ui.clicks['Pinned 0###fl_view_Pinned'] = true;
 frames(1);
 ui.clicks['Pinned 0###fl_view_Pinned'] = nil;
 check('main filter leaves overlay intact', shows('No friends in Pinned') and shows('^Bob$') and shows('^Friends online$'));
+check('no overlay status controls when live status is off', not shows('^%[Set status%]$'));
 ui.clicks['Show all friends'] = true;
 frames(1);
 ui.clicks['Show all friends'] = nil;
@@ -1005,6 +1032,9 @@ do
     command('/fl diagnose');
     local report = table.concat(chatlog, ' ', start);
     check('diagnostics show sync and save state', report:find('last sync:') and report:find('save:'));
+    check('diagnostics show the installed version', report:find('Friends ' .. addon.version .. ' |', 1, true) ~= nil);
+    check('diagnostics show aggregate reply and timing data', report:find('Sync 1') and report:find('parse/apply'));
+    check('diagnostics include transport and TLS timing together', report:find('HTTP peak', 1, true) and report:find('TLS setup', 1, true));
     for _, private in ipairs({ server, '127.0.0.1', 'test-relay-key', 'Selene', 'Invisible' }) do
         check('diagnostics omit ' .. private, not report:find(private, 1, true));
     end
@@ -1324,6 +1354,35 @@ check('overlay shows online friends without the main window', ui.windows['Friend
     and shows('^Friends online$') and shows('^Selene$') and shows("^Southern San d'Oria$"), table.concat(ui.texts, ' | '));
 check('overlay shows a friend standing nearby', shows('^Bob$') and shows('^Nearby$'), table.concat(ui.texts, ' | '));
 check("overlay shows a friend's status message", shows('^LFG Kuftal$'));
+do
+    local function click(label)
+        ui.clicks[label] = true;
+        frames(1);
+        ui.clicks[label] = nil;
+        frames(1);
+    end
+    check('overlay shows my current status', shows('^%[Me: Selling crystals##fl_status_btn%]$'));
+    click('x##fl_status_clear');
+    check('clear from the overlay', shows('^%[Set status%]$'));
+    click('Set status');
+    check('overlay opens status picker', shows('^%[AFK%]$') and shows('^%[Invisible%]$'));
+    click('AFK');
+    check('overlay sets a preset', shows('^%[Me: AFK##fl_status_btn%]$'));
+    click('Me: AFK##fl_status_btn');
+    click('Invisible');
+    check('overlay shows Invisible', shows('^%[Me: Invisible##fl_status_btn%]$'));
+    click('x##fl_status_clear');
+    check('overlay can leave Invisible', shows('^%[Set status%]$'));
+    click('Set status');
+    ui.inputs['##fl_status_text'] = 'Selling crystals in Bastok';
+    frames(1);
+    ui.inputs['##fl_status_text'] = nil;
+    ui.hover = true;
+    frames(1);
+    ui.hover = nil;
+    check('overlay previews custom text with the full status on hover',
+        shows('^%[Me: Selling crystals in Ba%.%.%.##fl_status_btn%]$') and shows('^tip:Selling crystals in Bastok$'));
+end
 check('overlay shows a recently seen friend as probably online', shows('^Carl$') and shows('^seen just now %(party%)$'), table.concat(ui.texts, ' | '));
 local function at(pattern) for i, t in ipairs(ui.texts) do if (t:find(pattern)) then return i; end end return math.huge; end
 check('no group labels without groups', not shows('^Other$'));
@@ -1399,6 +1458,12 @@ frames(1);
 check('minimized overlay is one line', shows('^Friends online: 2$') and shows('^, 1 seen$') and not shows('^Selene$')
     and shows('^%[%+##fl_ov_size%]$'), table.concat(ui.texts, ' | '));
 check('minimized state is saved', fl_data_ui().overlay_min == true);
+check('minimized overlay keeps a short status', shows('^%[Me: Selling cr%.%.%.##fl_status_btn%]$'));
+ui.clicks['x##fl_status_clear'] = true;
+frames(1);
+ui.clicks['x##fl_status_clear'] = nil;
+frames(1);
+check('clear status while minimized', shows('^%[Set status%]$') and not shows('^Selene$'));
 ui.clicks['+##fl_ov_size'] = true;
 frames(1);
 ui.clicks['+##fl_ov_size'] = nil;
@@ -1432,6 +1497,8 @@ check('overlay off', said('Overlay off') and not ui.windows['Friends online##fl_
 relay_post('/v2/sync', { name = 'Selene', token = sel.token, friends = { 'Anemone' }, presence = { zone = 230, job = 6, lvl = 70 } });
 command('/fl relay off');
 frames(5, 0.05);
+command('/fl diagnose');
+check('diagnostics retain the offline reason after disabling', said('Last offline report: .*live status disabled'));
 command('/fl relay on');
 check('login summary', wait_for(function () return said("Friends online: Selene %(Southern San d'Oria%)") end, 30), table.concat(chatlog, ' | '));
 command('/fl notify summary off');

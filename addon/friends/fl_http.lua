@@ -4,7 +4,8 @@
 * The game calls our code once per frame, so nothing here may wait on the
 * network. A request is a little state machine: connect -> TLS handshake ->
 * send -> receive. Each call to req:step() moves it forward as far as it can
-* without blocking, except for uncached DNS, and returns true when finished.
+* and returns true when finished. Uncached DNS and local certificate setup
+* still use frame time. Reuse the parsed trust store when possible.
 *
 * Uses the LuaSocket + LuaSec copies that ship with Ashita v4 (socket, socket.ssl).
 * Works outside the game too (plain LuaSocket/LuaSec), which is how it's tested.
@@ -27,6 +28,33 @@ local dns_cache = {};
 
 local function now()
     return socket.gettime();
+end
+
+-- Passing a params table to LuaSec rebuilds the full CA store inside the
+-- render callback. Keep one context, never a connection or peer certificate.
+-- Check the bundle contents so a replaced/deleted file takes effect immediately.
+local cached_tls;
+local function client_context(host, port, path)
+    local params = {
+        mode = 'client', protocol = 'any',
+        options = { 'all', 'no_sslv2', 'no_sslv3', 'no_tlsv1' },
+        verify = { 'peer', 'fail_if_no_peer_cert' }, cafile = path,
+    };
+    if (type(ssl.newcontext) ~= 'function') then return params; end
+    local file, err = io.open(path, 'rb');
+    if (not file) then cached_tls = nil; return nil, err or 'cannot open CA bundle'; end
+    local pem = file:read('*a');
+    file:close();
+    if (not pem or #pem == 0) then cached_tls = nil; return nil, 'empty or unreadable CA bundle'; end
+    local c = cached_tls;
+    if (c and c.host == host and c.port == port and c.path == path and c.pem == pem) then
+        return c.context, nil, true;
+    end
+    cached_tls = nil;
+    local context, why = ssl.newcontext(params);
+    if (not context) then return nil, why; end
+    cached_tls = { host = host, port = port, path = path, pem = pem, context = context };
+    return context;
 end
 
 function http.parse_url(url)
@@ -222,7 +250,9 @@ function Request:advance()
     for _ = 1, 8 do
         local st = self.state;
         if (st == 'start') then
+            local start = now();
             local ip, err = resolve(self.u.host, self.opts.cached_dns_only);
+            self.dns_ms = (now() - start) * 1000;
             if (ip == nil) then return self:fail(err); end
             self.sock = socket.tcp();
             self.sock:settimeout(0);
@@ -241,14 +271,11 @@ function Request:advance()
             self.state = 'connected';
         elseif (st == 'connected') then
             if (self.u.scheme == 'https') then
-                local params = {
-                    mode = 'client',
-                    protocol = 'any',
-                    options = { 'all', 'no_sslv2', 'no_sslv3', 'no_tlsv1' },
-                    verify = { 'peer', 'fail_if_no_peer_cert' },
-                    cafile = self.opts.cafile,
-                };
-                local conn, werr = ssl.wrap(self.sock, params);
+                local start = now();
+                local context, why, reused = client_context(self.u.host, self.u.port, self.opts.cafile);
+                if (not context) then return self:fail('tls: ' .. tostring(why)); end
+                local conn, werr = ssl.wrap(self.sock, context);
+                self.tls_ms, self.reused_tls = (now() - start) * 1000, reused == true;
                 if (conn == nil) then return self:fail('tls: ' .. tostring(werr)); end
                 self.conn = conn;
                 pcall(function () conn:sni(self.u.host); end);
@@ -315,7 +342,9 @@ function Request:step()
         self:fail('timed out');
         return true;
     end
+    local start = now();
     local ok, err = pcall(self.advance, self);
+    self.peak_ms = math.max(self.peak_ms or 0, (now() - start) * 1000);
     if (not ok) then self:fail(tostring(err)); end
     return self.done == true;
 end
